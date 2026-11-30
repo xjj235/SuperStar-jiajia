@@ -1,0 +1,21 @@
+## 模块说明
+
+- `__init__.py` 格式化输出辅助
+- `base.py` Chaoxing 核心：登录、课程、章节、视频/文档/测验任务点
+- `answer.py` 题库框架：provider 调度、查询、写回自迭代题库
+- `tiku_deepseek.py` DeepSeek 答题（四级兜底 + 图片 OCR + 联网搜索）
+- `quiz.py` 题干归一化、答案匹配（匹配不到返回空，不盲猜）
+- `question_bank.py` 自迭代题库（SQLite，提交后回读纠错）
+- `answer_check.py` 答案检查
+- `cipher.py` AES 加解密
+- `config.py` 全局常量
+- `cookies.py` Cookie 读写
+- `cxsecret_font.py` 超星字体加密解析
+- `decode.py` 作业/章节页面解析
+- `exceptions.py` 异常类
+- `font_decoder.py` 字体解码器
+- `logger.py` 日志
+- `notification.py` 通知（ServerChan / Telegram）
+- `process.py` 进度显示
+- `captcha.py` 验证码识别（未接入，依赖 ddddocr）
+- `live.py` / `live_process.py` 直播任务

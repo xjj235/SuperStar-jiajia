@@ -1,0 +1,82 @@
+name: 刷课-账号3
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/account3.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  Start:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拷贝代码
+        uses: actions/checkout@v7
+
+      - name: 设置python环境
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: 安装依赖包
+        run: pip install -r ./requirements.txt
+
+      - name: 恢复题库缓存
+        uses: actions/cache@v6
+        with:
+          path: |
+            question_bank.sqlite3
+            question_bank.sqlite3-wal
+          key: question-bank-acc3-${{ github.run_id }}
+          restore-keys: question-bank-acc3-
+
+      - name: 合并题库种子
+        run: |
+          for f in seed/question_bank.sqlite3 seed/question_bank_acc3.sqlite3; do
+            if [ -f "$f" ]; then
+              python tools/bank_sync.py "$f" || true
+            fi
+          done
+
+      - name: Run main.py
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          TIKU_PROVIDER: "TikuDeepSeek"
+          TIKU_SUBMIT: "true"
+        run: |
+          python main.py -u "13540503831" -p "12250212m" -l "266950195269186878,257405383,238422372,268584482,268569913,267332084,207826234,267394186,204991328,223014189,245007953,266950195,266834643,207695340,263367352,204883418,261564934,259791562,261778361,260844199,260737373,260607152,257312351,255183135,219249428,255460733,255319673,255216016,236398520,253196462,245523297,238496967,217305699,217305699,250238423,250783949,241221914,242131825,238285073,219234966,244690000,204816710,246272798,244970234,246311255"
+
+      - name: 上传题库产物
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: question-bank-acc3
+          path: |
+            question_bank.sqlite3
+            question_bank.sqlite3-wal
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: 回写题库种子
+        if: always()
+        run: |
+          set +e
+          if [ ! -f question_bank.sqlite3 ]; then
+            echo "没有题库文件，跳过"
+            exit 0
+          fi
+          cp question_bank.sqlite3 seed/question_bank_acc3.sqlite3
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add seed/question_bank_acc3.sqlite3
+          if git diff --cached --quiet; then
+            echo "题库没变化，跳过提交"
+            exit 0
+          fi
+          git commit --allow-empty-message -m ""
+          git pull --rebase --autostash origin main || true
+          git push || true
