@@ -11,6 +11,11 @@ on:
 permissions:
   contents: write
 
+# 同一工作流只保留最新一次运行：新触发直接取代旧的，不排队；三个工作流分组不同、互不影响
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
 jobs:
   Start:
     runs-on: ubuntu-latest
@@ -18,6 +23,8 @@ jobs:
     steps:
       - name: 拷贝代码
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: 设置python环境
         uses: actions/setup-python@v7
@@ -40,7 +47,7 @@ jobs:
         run: |
           for f in seed/question_bank.sqlite3 seed/question_bank_acc3.sqlite3; do
             if [ -f "$f" ]; then
-              python tools/bank_sync.py "$f" || true
+              python tools/bank_sync.py "$f" || echo "种子合并失败，继续（不影响刷课）"
             fi
           done
 
@@ -49,6 +56,8 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
           TIKU_PROVIDER: "TikuDeepSeek"
           TIKU_SUBMIT: "true"
+          # 让日志实时刷出来，否则长时间运行看不到进度
+          PYTHONUNBUFFERED: "1"
         run: |
           # 不传 -l 时默认学习全部未结束课程；只刷指定课程时加：-l "课程ID1,课程ID2"
           python main.py -u "13540503831" -p "12250212m"
@@ -72,14 +81,17 @@ jobs:
             echo "没有题库文件，跳过"
             exit 0
           fi
-          python tools/bank_sync.py --writeback seed/question_bank_acc3.sqlite3
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           for i in 1 2 3; do
+            # 每次都基于远端最新种子合并，避免覆盖别人的新答案
             git fetch origin main || true
             git reset --mixed origin/main >/dev/null 2>&1 || true
             git checkout -- seed/question_bank_acc3.sqlite3 2>/dev/null || true
-            python tools/bank_sync.py --writeback seed/question_bank_acc3.sqlite3 || true
+            if ! python tools/bank_sync.py --writeback seed/question_bank_acc3.sqlite3; then
+              echo "回写脚本出错，种子保持远端版本"
+              exit 0
+            fi
             git add seed/question_bank_acc3.sqlite3
             if git diff --cached --quiet; then
               echo "题库没有新内容，跳过提交"
@@ -93,5 +105,5 @@ jobs:
             echo "推送被并发提交顶掉，重试 ($i/3)"
             sleep 5
           done
-          echo "回写失败（并发冲突），已跳过，不影响主任务"
+          echo "::warning::题库回写失败（并发冲突），答案已保存在 artifact question-bank-acc3 中，可用 tools/recover_banks.py 补回"
           exit 0

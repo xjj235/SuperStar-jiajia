@@ -52,6 +52,7 @@ def merge(local_path: str, other_path: str) -> dict:
     conn.execute("ATTACH DATABASE ? AS src", (other_path,))
     src_tables = {r[0] for r in conn.execute("SELECT name FROM src.sqlite_master WHERE type='table'")}
     if "answers" not in src_tables:
+        conn.close()
         raise SystemExit("对方库里没有 answers 表，不是题库文件")
 
     added = updated = 0
@@ -163,7 +164,13 @@ def writeback(seed_path: str) -> int:
     with open(seed_path, "rb") as f:
         backup = f.read()
     before = _signature(seed_path)
-    res = merge(seed_path, LOCAL)
+    try:
+        res = merge(seed_path, LOCAL)
+    except BaseException as exc:  # 合并中途出错就把种子还原，别留下半个库
+        with open(seed_path, "wb") as f:
+            f.write(backup)
+        print(f"回写失败，种子已还原: {exc}")
+        return 1
     after = _signature(seed_path)
     if before == after:
         with open(seed_path, "wb") as f:
@@ -171,13 +178,12 @@ def writeback(seed_path: str) -> int:
         print("题库没有实质变化，跳过回写")
         return 0
     print(f"回写完成：新增 {res['added']} 条答案，更新 {res['updated']} 条")
-    return res["added"]
+    return 0
 
 
 def main():
     if len(sys.argv) >= 3 and sys.argv[1] == "--writeback":
-        writeback(sys.argv[2])
-        return
+        sys.exit(writeback(sys.argv[2]))
     if len(sys.argv) < 2:
         print(__doc__)
         conn = sqlite3.connect(LOCAL)
