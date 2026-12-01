@@ -75,11 +75,21 @@ jobs:
           python tools/bank_sync.py --writeback seed/question_bank_acc4.sqlite3
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add seed/question_bank_acc4.sqlite3
-          if git diff --cached --quiet; then
-            echo "题库没变化，跳过提交"
-            exit 0
-          fi
-          git commit --allow-empty-message -m ""
-          git pull --rebase --autostash origin main || true
-          git push || true
+          for i in 1 2 3; do
+            git fetch origin main || true
+            git reset --mixed origin/main || true
+            git add seed/question_bank_acc4.sqlite3
+            if git diff --cached --quiet; then
+              echo "题库没变化，跳过提交"
+              exit 0
+            fi
+            git commit --allow-empty-message -m ""
+            if git push origin HEAD:main; then
+              echo "回写成功"
+              exit 0
+            fi
+            echo "推送被并发提交顶掉，重试 ($i/3)"
+            sleep 5
+          done
+          echo "回写失败（并发冲突），已跳过，不影响主任务"
+          exit 0
