@@ -83,7 +83,7 @@ def merge(local_path: str, other_path: str) -> dict:
                 (row["answer"], row.get("source"), new_conf, verified, ok, fail,
                  row.get("updated_at"), row["qkey"]))
             updated += 1
-        else:
+        elif (ok, fail, verified) != (old.get("ok") or 0, old.get("fail") or 0, old.get("verified") or 0):
             conn.execute("UPDATE answers SET ok=?, fail=?, verified=? WHERE qkey=?", (ok, fail, verified, row["qkey"]))
 
     conn.execute("""
@@ -93,9 +93,11 @@ def merge(local_path: str, other_path: str) -> dict:
     """)
     conn.execute("""
         UPDATE questions SET
-            hits = hits + COALESCE((SELECT hits FROM src.questions s WHERE s.qkey=questions.qkey), 0),
+            hits = MAX(COALESCE(hits,0), COALESCE((SELECT hits FROM src.questions s WHERE s.qkey=questions.qkey), 0)),
             last_seen = MAX(COALESCE(last_seen,0), COALESCE((SELECT last_seen FROM src.questions s WHERE s.qkey=questions.qkey),0))
         WHERE qkey IN (SELECT qkey FROM src.questions)
+          AND (COALESCE(hits,0) < COALESCE((SELECT hits FROM src.questions s WHERE s.qkey=questions.qkey), 0)
+               OR COALESCE(last_seen,0) < COALESCE((SELECT last_seen FROM src.questions s WHERE s.qkey=questions.qkey),0))
     """)
     conn.execute("""
         INSERT INTO submissions(batch,qkey,answer,status,created_at)
