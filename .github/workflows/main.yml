@@ -80,10 +80,12 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           for i in 1 2 3; do
             git fetch origin main || true
-            git reset --mixed origin/main || true
+            git reset --mixed origin/main >/dev/null 2>&1 || true
+            git checkout -- seed/question_bank.sqlite3 2>/dev/null || true
+            python tools/bank_sync.py --writeback seed/question_bank.sqlite3 || true
             git add seed/question_bank.sqlite3
             if git diff --cached --quiet; then
-              echo "题库没变化，跳过提交"
+              echo "题库没有新内容，跳过提交"
               exit 0
             fi
             git commit --allow-empty-message -m ""

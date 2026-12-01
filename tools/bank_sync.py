@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import sys
@@ -109,6 +110,7 @@ def merge(local_path: str, other_path: str) -> dict:
     """)
     conn.commit()
     conn.execute("DETACH DATABASE src")
+    conn.close()
     return {"added": added, "updated": updated}
 
 
@@ -124,14 +126,31 @@ def _count(path: str) -> int:
         return 0
 
 
+def _signature(path: str) -> str:
+    """题库语义指纹：只含会影响答题结果的字段，忽略 hits/last_seen 这类统计量"""
+    conn = sqlite3.connect(path)
+    try:
+        rows = list(conn.execute(
+            "SELECT qkey, answer, COALESCE(source,''), COALESCE(confidence,0),"
+            " COALESCE(verified,0), COALESCE(ok,0), COALESCE(fail,0), COALESCE(updated_at,0)"
+            " FROM answers ORDER BY qkey"))
+        qkeys = [r[0] for r in conn.execute("SELECT qkey FROM questions ORDER BY qkey")]
+    except sqlite3.Error:
+        return ""
+    finally:
+        conn.close()
+    raw = repr(rows) + "|" + repr(qkeys)
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
 def writeback(seed_path: str) -> int:
-    """把本地题库并回种子；只增不减，避免用空库覆盖种子"""
+    """把本地题库并回种子；只增不减，且无实质变化时不改文件"""
     seed_path = os.path.abspath(seed_path)
     if not os.path.exists(LOCAL):
         print(f"本地题库不存在，跳过回写: {LOCAL}")
         return 0
-    if _count(LOCAL) <= _count(seed_path):
-        print(f"本地题库没有更多题目，跳过回写（本地 {_count(LOCAL)} / 种子 {_count(seed_path)}）")
+    if _count(LOCAL) == 0:
+        print("本地题库为空，跳过回写")
         return 0
     if not os.path.exists(seed_path):
         os.makedirs(os.path.dirname(seed_path) or ".", exist_ok=True)
@@ -139,7 +158,16 @@ def writeback(seed_path: str) -> int:
         conn.executescript(SCHEMA)
         conn.commit()
         conn.close()
+    with open(seed_path, "rb") as f:
+        backup = f.read()
+    before = _signature(seed_path)
     res = merge(seed_path, LOCAL)
+    after = _signature(seed_path)
+    if before == after:
+        with open(seed_path, "wb") as f:
+            f.write(backup)
+        print("题库没有实质变化，跳过回写")
+        return 0
     print(f"回写完成：新增 {res['added']} 条答案，更新 {res['updated']} 条")
     return res["added"]
 
