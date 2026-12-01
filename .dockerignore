@@ -1,0 +1,18 @@
+# 不要打进镜像的东西：账号密码、运行时产生的文件、仓库元数据
+config.ini
+cookies.txt
+cache.json
+chaoxing*.log
+question_bank*.sqlite3
+question_bank*.sqlite3-wal
+question_bank*.sqlite3-shm
+vision_cache.json
+vision_report.json
+seed/
+.git/
+.gitignore
+.github/
+__pycache__/
+*.pyc
+_bank_dl/
+node_modules/

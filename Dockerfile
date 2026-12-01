@@ -4,7 +4,8 @@ WORKDIR /app
 
 COPY . /app
 
-RUN pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+# 优先用国内镜像源，失败自动回退到官方源（国外构建也能装）
+RUN pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple || pip install -r requirements.txt
 
 # 创建配置文件目录并提供默认配置
 RUN mkdir -p /config && \
