@@ -1623,18 +1623,18 @@ class Chaoxing:
 
     @staticmethod
     def _identity_ids(_html: str) -> list:
-        """从话题页里取本人标识(puid 优先, 取不到退回 uid)"""
+        """从话题页 window.obj 里取本人标识(puid/uid), 页面里其他用户的 puid 不能算"""
         _html = _html or ""
-        _puid, _uid = [], []
-        for _m in re.finditer(r'"puid"\s*:\s*"?(\d+)', _html):
-            if _m.group(1) not in _puid:
-                _puid.append(_m.group(1))
-        if _puid:
-            return _puid
-        for _m in re.finditer(r'"uid"\s*:\s*"?(\d+)', _html):
-            if _m.group(1) not in _uid:
-                _uid.append(_m.group(1))
-        return _uid
+        _m = re.search(r"window\.obj\s*=\s*\{", _html)
+        if not _m:
+            return []
+        _seg = _html[_m.end(): _m.end() + 4000]
+        _ids = []
+        for _key in ("puid", "uid"):
+            _mm = re.search(rf'"{_key}"\s*:\s*"?(\d+)', _seg)
+            if _mm and _mm.group(1) not in _ids:
+                _ids.append(_mm.group(1))
+        return _ids
 
     def study_read(self, _course, _job, _job_info) -> StudyResult:
         """
