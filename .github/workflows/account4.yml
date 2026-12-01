@@ -30,9 +30,16 @@ jobs:
         uses: actions/setup-python@v7
         with:
           python-version: '3.13'
+          cache: pip
 
       - name: 安装依赖包
-        run: pip install -r ./requirements.txt
+        run: pip install -q -r ./requirements.txt
+
+      - name: 语法与自检
+        run: |
+          # 秒级门禁：语法错误/自检失败就不必再跑几小时
+          python -m compileall -q api main.py selftest.py
+          python selftest.py
 
       - name: 恢复题库缓存
         uses: actions/cache@v6
@@ -45,9 +52,10 @@ jobs:
 
       - name: 合并题库种子
         run: |
-          for f in seed/question_bank.sqlite3 seed/question_bank_acc4.sqlite3; do
+          # 三个种子全部合并：任一账号学到的答案，全部账号都能用
+          for f in seed/question_bank.sqlite3 seed/question_bank_acc3.sqlite3 seed/question_bank_acc4.sqlite3; do
             if [ -f "$f" ]; then
-              python tools/bank_sync.py "$f" || echo "种子合并失败，继续（不影响刷课）"
+              python tools/bank_sync.py "$f" || echo "合并 $f 失败，继续（不影响刷课）"
             fi
           done
 
@@ -65,7 +73,7 @@ jobs:
           # 这样后面的「回写题库种子」一定还有机会执行，答案不会丢。
           timeout --signal=INT --kill-after=90 19200 python main.py -u "15700662229" -p "ZXW060511"
           STATUS=$?
-          if [ "$STATUS" -eq 124 ] || [ "$STATUS" -eq 130 ]; then
+          if [ "$STATUS" -eq 124 ] || [ "$STATUS" -eq 130 ] || [ "$STATUS" -eq 137 ]; then
             echo "::warning::达到时间预算，已优雅停止（本次答案随后回写种子）"
             STATUS=0
           fi

@@ -97,14 +97,19 @@ python selftest.py
 
 ## 部署到 GitHub Actions
 
-1. 账号和课程直接写在 `.github/workflows/main.yml` 的启动命令里（和原项目一致）：
+1. 账号直接写在对应 workflow 的启动命令里（一个账号一个文件）：
+   `.github/workflows/main.yml`、`.github/workflows/account3.yml`、`.github/workflows/account4.yml`
    ```yaml
-   python main.py -u "你的账号" -p "你的密码" -l "课程ID"
+   python main.py -u "你的账号" -p "你的密码"                          # 不写 -l = 学习账号下全部未结束课程
+   python main.py -u "你的账号" -p "你的密码" -l "课程ID1,课程ID2"     # 只刷指定课程
    ```
-2. `DEEPSEEK_API_KEY` 建议放 Secrets：仓库 → Settings → Secrets and variables → Actions（可选 `TIKU_PROVIDER`）
+2. `DEEPSEEK_API_KEY` 放 Secrets：仓库 → Settings → Secrets and variables → Actions
 3. workflow 里已固定 `TIKU_SUBMIT: "true"`：章节测验必须真提交，否则上一章不算完成，后面章节会一直「未开启」
-4. 明文写进 workflow 会随仓库公开，**不要把仓库设为 Public**，或在跑通后把账号改回 Secrets
-5. `.github/workflows/main.yml` 默认手动触发，需要定时就取消 `schedule` 注释；题库靠 seed + actions/cache + artifact 三重保留
+4. 触发方式：手动 Run workflow，或者改对应的 workflow 文件后 push（只触发改动的那个，不排队；同一个 workflow 新运行会取消旧的）
+5. 运行前先跑「语法与自检」门禁（compileall + selftest），代码有问题几秒内就红，不会白跑几小时
+6. 时间预算：job 上限 350 分钟，主程序到 320 分钟先发 SIGINT 优雅收尾；不管正常结束、失败还是超时，都会先把本次学到的答案回写种子
+7. 题库：三个账号的种子在开跑前全部互相合并，任一账号学到的答案三个账号都能用；回写失败时日志会提示用 `tools/recover_banks.py` 从 artifact 补回
+8. 明文写进 workflow 会随仓库公开，**不要把仓库设为 Public**，或在跑通后把账号改回 Secrets
 
 ## 章节未开启
 
