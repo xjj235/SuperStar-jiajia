@@ -4,15 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
-    paths:
-      - '.github/workflows/main.yml'
-  # 需要每天定时刷课就把下面两行取消注释
-  # schedule:
-  #   - cron: "0 8 * * *"
-
-concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: false
+    # 除 seed 外的任何改动都触发，三个任务并行跑，互不排队；
+    # 只改 seed 时忽略，避免机器人回写题库触发死循环
+    paths-ignore:
+      - 'seed/**'
 
 permissions:
   contents: write
@@ -76,6 +71,7 @@ jobs:
       - name: 回写题库种子
         if: always()
         run: |
+          set +e
           if [ ! -f question_bank.sqlite3 ]; then
             echo "没有题库文件，跳过"
             exit 0
@@ -90,4 +86,4 @@ jobs:
           fi
           git commit --allow-empty-message -m ""
           git pull --rebase --autostash origin main || true
-          git push
+          git push || (sleep 8; git pull --rebase --autostash origin main || true; git push) || true

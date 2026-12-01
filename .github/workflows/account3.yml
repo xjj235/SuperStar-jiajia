@@ -4,12 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [ main ]
-    paths:
-      - '.github/workflows/account3.yml'
-
-concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: false
+    # 除 seed 外的任何改动都触发，三个任务并行跑，互不排队；
+    # 只改 seed 时忽略，避免机器人回写题库触发死循环
+    paths-ignore:
+      - 'seed/**'
 
 permissions:
   contents: write
