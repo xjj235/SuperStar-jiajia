@@ -75,6 +75,20 @@ python tools/bank_sync.py _bank_dl/question_bank.sqlite3
 
 `tools/bank_sync.py` 不带参数时只打印本地题库统计。
 
+### 回写失败怎么救
+
+回写步骤不会再因为并发而报错（内部是 fetch + reset + 重新合并 + 重试 3 次，永远线性提交）。
+如果某次运行确实没能推上去（被取消、网络异常等），数据仍在 artifact 里，一条命令补回：
+
+```bash
+python tools/recover_banks.py            # 只合并，先看会补多少
+python tools/recover_banks.py --push     # 合并后提交并推送
+python tools/recover_banks.py --run 46603573547   # 只捞某一次运行
+```
+
+它会自动找出所有 `question-bank*` 产物，按名字并进对应的 `seed/question_bank*.sqlite3`，
+只增不减（来源优先级 correct > verified > ai > provider），所以放心重复跑。
+
 装好后可以先跑离线自检：
 
 ```bash
