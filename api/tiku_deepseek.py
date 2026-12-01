@@ -105,7 +105,7 @@ class TikuDeepSeek(Tiku):
 
         if not parsed:
             # ④ 四级(推理/重问/网页搜索/最接近)均失败:返回 None(由 study_work 用最后防线兜底,保证提交不失败)
-            logger.error(f"DeepSeek 推理/重问/网页搜索/最接近均无有效答案: {q_info.get('title','')}")
+            logger.warning(f"DeepSeek 推理/重问/网页搜索/最接近均无有效答案: {q_info.get('title','')}")
             return None
         logger.info(f"{self.name} 回答: {answer_text} -> {parsed}")
         return parsed

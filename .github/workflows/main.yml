@@ -1,13 +1,18 @@
 name: 刷课
 
 on:
-  # 配好 Secrets 后可手动触发；需要 push 自动跑就取消下面三行注释
-  # push:
-  #   branches: [ main ]
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/main.yml'
   # 需要每天定时刷课就把下面两行取消注释
   # schedule:
   #   - cron: "0 8 * * *"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -15,6 +20,7 @@ permissions:
 jobs:
   Start:
     runs-on: ubuntu-latest
+    timeout-minutes: 330
     steps:
       - name: 拷贝代码
         uses: actions/checkout@v7
@@ -53,7 +59,8 @@ jobs:
           # 必须真提交，否则章节检测不算完成、后面章节永远未开启
           TIKU_SUBMIT: "true"
         run: |
-          python main.py -u "18583871403" -p "LYh9118926#" -l "266950195"
+          # 不传 -l 时默认学习全部未结束课程；只刷指定课程时加：-l "课程ID1,课程ID2"
+          python main.py -u "18583871403" -p "LYh9118926#"
 
       - name: 上传题库产物
         if: always()

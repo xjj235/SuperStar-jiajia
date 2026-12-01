@@ -2,6 +2,14 @@ name: 刷课-账号4
 
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - '.github/workflows/account4.yml'
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -9,6 +17,7 @@ permissions:
 jobs:
   Start:
     runs-on: ubuntu-latest
+    timeout-minutes: 330
     steps:
       - name: 拷贝代码
         uses: actions/checkout@v7
@@ -44,7 +53,8 @@ jobs:
           TIKU_PROVIDER: "TikuDeepSeek"
           TIKU_SUBMIT: "true"
         run: |
-          python main.py -u "15700662229" -p "ZXW060511" -l "266950195"
+          # 不传 -l 时默认学习全部未结束课程；只刷指定课程时加：-l "课程ID1,课程ID2"
+          python main.py -u "15700662229" -p "ZXW060511"
 
       - name: 上传题库产物
         if: always()

@@ -142,6 +142,8 @@ class Tiku:
     DISABLE = False     # 停用标志
     SUBMIT = False      # 提交标志
     COVER_RATE = 0.8    # 覆盖率
+    # 覆盖率不足时是否仍然提交（不提交则章节无法完成，默认开启）
+    SUBMIT_ON_LOW_COVER = True
     true_list = []
     false_list = []
     SOURCE_NAME = "provider"   # 写题库时记录的来源
@@ -188,6 +190,8 @@ class Tiku:
             # 设置提交模式（缺项用默认值，避免配置不全直接崩）
             self.SUBMIT = str(self._conf.get('submit', 'false')).lower() in ('1', 'true', 'yes', 'on')
             self.COVER_RATE = float(self._conf.get('cover_rate') or 0.9)
+            self.SUBMIT_ON_LOW_COVER = str(
+                self._conf.get('submit_on_low_cover', 'true')).lower() in ("1", "true", "yes", "on")
             self.true_list = (self._conf.get('true_list') or '正确,对,√,是').split(',')
             self.false_list = (self._conf.get('false_list') or '错误,错,×,否,不对,不正确').split(',')
             self.GUESS_WHEN_UNRESOLVED = str(

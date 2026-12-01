@@ -32,10 +32,11 @@ def decode_course_list(html_text: str) -> List[Dict[str, str]]:
     course_list = []
     
     for course in raw_courses:
-        # 跳过未开放课程
-        if course.select_one("a.not-open-tip") or course.select_one("div.not-open-tip"):
-            continue
-        
+        # 已结束/未开放的课程不丢弃, 打上标记交给上层决定是否跳过
+        _tip = course.select_one("a.not-open-tip") or course.select_one("div.not-open-tip")
+        _tip_text = _tip.get_text(" ", strip=True) if _tip else ""
+        _is_ended = ("已结束" in _tip_text) or ("已关闭" in _tip_text)
+
         course_detail = {
             "id": course.attrs["id"],
             "info": course.attrs["info"],
@@ -45,7 +46,9 @@ def decode_course_list(html_text: str) -> List[Dict[str, str]]:
             "cpi": re.findall(r"cpi=(.*?)&", course.select_one("a").attrs["href"])[0],
             "title": course.select_one("span.course-name").attrs["title"],
             "desc": course.select_one("p.margint10").attrs["title"] if course.select_one("p.margint10") else "",
-            "teacher": course.select_one("p.color3").attrs["title"]
+            "teacher": course.select_one("p.color3").attrs["title"] if course.select_one("p.color3") else "",
+            "isEnded": _is_ended,
+            "tipText": _tip_text,
         }
         course_list.append(course_detail)
     
@@ -198,6 +201,14 @@ def decode_course_card(html_text: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
     if passed_jobs:
         job_info["passed_jobs"] = passed_jobs
 
+    # 平台真正登记为任务点(job/isJob 为真)的附件数量；
+    # 为 0 说明这一章只是「纯资源」，完成靠打开学习页(studentstudyAjax)，不靠任何任务点上报
+    _real_jobs = sum(
+        1 for _c in cards
+        if _c.get("job") or (_c.get("property") or {}).get("isJob")
+    )
+    job_info["realJobCount"] = _real_jobs
+
     # 讨论模块有两种形态: attachments 里的 insertbbs, 或页面里的 iframe
     _seen = {j.get("jobid") for j in job_list if j.get("jobid")}
     for _job in _process_bbs_cards(html_text):
@@ -208,6 +219,10 @@ def decode_course_card(html_text: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
     # 页面有 mArg 但没有任何附件: 平台侧还没挂任务内容, 不是解析失败
     if not job_list and not passed_jobs and not cards:
         job_info["emptyCard"] = True
+
+    # 有附件但都不是真正的任务点(全是纯资源): 走「打开学习页」的完成方式
+    if cards and _real_jobs == 0 and not passed_jobs:
+        job_info["resourceOnly"] = True
 
     return job_list, job_info
 
@@ -224,7 +239,10 @@ _MODULE_TYPE_MAP = {
     "document": "document",
     "inserttest": "test",
     "insertimage": "image",
+    "insertvote": "vote",
+    "vote": "vote",
     "image": "image",
+    "insertbook": "",  # 课件/图书资源, 无完成任务接口, 交给学习页登记
 }
 
 # 图标/占位图过滤
@@ -304,6 +322,22 @@ def _process_image_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+def _process_unknown_task(card: Dict[str, Any]) -> Dict[str, Any]:
+    """未知模块: 产出 unknown 任务, 由上层视觉判断并计入跳过"""
+    _prop = card.get("property") or {}
+    return {
+        "type": "unknown",
+        "jobid": str(card.get("jobid") or _prop.get("jobid") or _prop.get("_jobid") or ""),
+        "name": _prop.get("title") or _prop.get("name", "未识别任务"),
+        "module": _prop.get("module", ""),
+        "mid": card.get("mid") or _prop.get("mid", ""),
+        "enc": card.get("enc", ""),
+        "otherinfo": card.get("otherInfo", ""),
+        "property": _prop,
+        "images": _collect_card_images(card),
+    }
+
+
 def _card_type(card: Dict[str, Any]) -> str:
     """取任务类型, type 缺失时用 property.module 映射"""
     _type = str(card.get("type") or "").lower()
@@ -314,8 +348,8 @@ def _card_type(card: Dict[str, Any]) -> str:
         return ""
     _mapped = _MODULE_TYPE_MAP.get(_module)
     if _mapped is None:
-        logger.warning(f"未知模块类型，已跳过: {_module}")
-        return ""
+        logger.warning(f"未知模块类型，交由视觉兜底: {_module}")
+        return "unknown"
     return _mapped
 
 
@@ -446,6 +480,15 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> tuple[List[Dict[st
             or property_data.get("vdoid") is not None
         )
 
+        # 作业/测试卡没有 job 标记时平台不给访问权限（实测 /mooc-ans/api/work 返回 403），
+        # 这类章节只要求打开学习页，不能当成任务点反复重试
+        _job_marked = bool(card.get("job") or property_data.get("isJob"))
+        if card_type in ("workid", "test") and not _job_marked:
+            logger.info(
+                f"作业/测试未标记为任务点（无访问权限），按纯资源处理: {property_data.get('title', '')}"
+            )
+            continue
+
         # 根据任务类型处理
         if is_live:
             live_job = _process_live_task(card)
@@ -477,12 +520,25 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> tuple[List[Dict[st
             _image_job = _process_image_task(card)
             if _image_job:
                 job_list.append(_image_job)
-        elif not card_type:
-            logger.debug(
-                f"非任务点模块已保留为视觉证据: {property_data.get('module', '') or property_data.get('title', '')}"
+        elif card_type == "unknown":
+            _unknown_job = _process_unknown_task(card)
+            job_list.append(_unknown_job)
+            logger.warning(
+                f"未识别任务类型，交由视觉兜底: {_unknown_job.get('module') or _unknown_job.get('name')}"
             )
+        elif not card_type:
+            logger.debug(f"模块无任务标记，跳过: {property_data.get('module', '') or property_data.get('title', '')}")
         else:
-            logger.warning(f"未知任务类型，已跳过: {card_type}")
+            _unknown_job = _process_unknown_task(card)
+            _unknown_job["type"] = card_type
+            job_list.append(_unknown_job)
+            logger.warning(f"未知任务类型，交由视觉兜底: {card_type}")
+
+    # 没有 jobid 的 video/document/workid/live 无法上报, 计入任务只会让整章永远失败
+    job_list = [
+        _j for _j in job_list
+        if _j.get("jobid") or _j.get("type") in ("bbs", "test", "unknown", "image", "vote")
+    ]
 
     return job_list, passed_jobs
 
@@ -627,7 +683,14 @@ def decode_questions_info(html_content: str) -> Dict[str, Any]:
     
     # 处理所有问题
     questions = []
-    for div_tag in soup.find("form").find_all("div", class_="singleQuesId"):
+    form_tag = soup.find("form")
+    if form_tag is None:
+        # 登录页 / 已结束 / 空壳页面都没有 form, 不能直接 find_all
+        logger.warning("题目页缺少 form 表单（登录页、未开放或无题目页面），解析结果为空")
+        form_data["questions"] = []
+        form_data["answerwqbid"] = ""
+        return form_data
+    for div_tag in form_tag.find_all("div", class_="singleQuesId"):
         question = _process_question(div_tag, font_decoder)
         if question:
             questions.append(question)
@@ -680,7 +743,8 @@ def _process_question(div_tag, font_decoder=None) -> Dict[str, Any]:
     """处理单个问题"""
     # 提取问题ID和题目类型
     question_id = div_tag.attrs.get("data", "")
-    q_type_code = div_tag.find("div", class_="TiMu").attrs.get("data", "")
+    _timu = div_tag.find("div", class_="TiMu")
+    q_type_code = _timu.attrs.get("data", "") if _timu is not None else ""
     q_type = _get_question_type(q_type_code)
     
     # 提取题目内容和选项

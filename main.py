@@ -68,7 +68,7 @@ def parse_args():
     parser.add_argument("-u", "--username", type=str, default=None, help="手机号账号")
     parser.add_argument("-p", "--password", type=str, default=None, help="登录密码")
     parser.add_argument(
-        "-l", "--list", type=str, default=None, help="要学习的课程ID列表, 以 , 分隔"
+        "-l", "--list", type=str, default=None, help="要学习的课程ID列表, 以 , 分隔; 不传则学习账号下全部未结束课程"
     )
     parser.add_argument(
         "-s", "--speed", type=float, default=1.0, help="视频播放倍速 (默认1, 最大2)"
@@ -290,9 +290,18 @@ def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, spe
         logger.trace(f"识别到插图任务, 任务章节: {course['title']}")
         return chaoxing.study_image(course, job)
     # 章节内测试：结构未确认，明确报错而不是静默跳过
-    elif job["type"] == "test":
-        logger.error(f"章节内测试任务暂不支持, 任务章节: {course['title']} 标题: {job.get('name', '')}")
-        return StudyResult.ERROR
+    elif job["type"] in ("test", "unknown"):
+        _hint = "章节内测试" if job["type"] == "test" else "未识别任务类型"
+        logger.warning(f"{_hint}，尝试视觉判断: 任务章节: {course['title']} 标题: {job.get('name', '')}")
+        try:
+            chaoxing.vision_probe_point(course, job_info, images=job.get("images"), kind="task_point")
+        except Exception as _e:  # noqa: BLE001
+            logger.debug(f"视觉判断失败: {_e}")
+        return StudyResult.SKIP
+    # 投票任务（需人工投，脚本无法完成）
+    elif job["type"] == "vote":
+        logger.warning(f"投票任务需人工完成，跳过: 任务章节: {course['title']} 标题: {job.get('name', '')}")
+        return StudyResult.SKIP
     # 直播任务
     elif job["type"] == "live":
         logger.trace(f"识别到直播任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
@@ -312,20 +321,31 @@ def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, spe
             )
             
             # 启动直播处理线程
-            thread = threading.Thread(
-                target=LiveProcessor.run_live,
-                args=(live, speed),
-                daemon=True
-            )
+            _box: dict[str, Any] = {"error": None}
+
+            def _run_live() -> None:
+                try:
+                    LiveProcessor.run_live(live, speed)
+                except BaseException as _exc:  # noqa: BLE001
+                    _box["error"] = _exc
+                    logger.error(f"直播任务执行失败: {type(_exc).__name__}: {_exc}")
+
+            thread = threading.Thread(target=_run_live, daemon=True)
             thread.start()
             thread.join()  # 等待直播处理完成
+            if _box["error"] is not None:
+                return StudyResult.ERROR
             return StudyResult.SUCCESS
         except Exception as e:
             logger.error(f"处理直播任务时出错: {str(e)}")
             return StudyResult.ERROR
 
-    logger.error(f"未知任务类型: {job['type']}")
-    return StudyResult.ERROR
+    logger.warning(f"未知任务类型，尝试视觉判断: {job['type']} 任务章节: {course['title']}")
+    try:
+        chaoxing.vision_probe_point(course, job_info, images=job.get("images"), kind="task_point")
+    except Exception as _e:  # noqa: BLE001
+        logger.debug(f"视觉判断失败: {_e}")
+    return StudyResult.SKIP
 
 
 @dataclass(order=True)
@@ -393,7 +413,6 @@ class JobProcessor:
         self._report()
 
 
-    @log_error
     def worker_thread(self):
         tqdm.set_lock(tqdm.get_lock())
         while True:
@@ -404,7 +423,20 @@ class JobProcessor:
                 logger.debug("Queue worker stopped")
                 return
 
-            task.result = process_chapter(self.chaoxing, self.course, task.point, self.speed)
+            try:
+                task.result = process_chapter(self.chaoxing, self.course, task.point, self.speed)
+            except BaseException as _e:  # noqa: BLE001
+                # 章节处理抛异常也必须 task_done, 否则 task_queue.join() 永久阻塞
+                logger.error("章节处理异常，按失败处理: {} | {}: {}",
+                             task.point["title"], type(_e).__name__, _e)
+                traceback.print_exc()
+                self.failed_tasks.append(task)
+                self.failed_indexes.add(task.index)
+                try:
+                    self.task_queue.task_done()
+                except ValueError:
+                    pass
+                continue
 
             match task.result:
                 case ChapterResult.SUCCESS:
@@ -445,17 +477,17 @@ class JobProcessor:
                         self.task_queue.task_done()
                         continue
 
-                    # 前面章节都完成了还不开 -> 多半是定时开放, 退避再等几次
+                    # 前面章节都完成了还不开 -> 多半是定时开放, 短暂退避再确认一次
                     task.tries += 1
-                    if task.tries >= min(3, self.notopen_max_tries):
+                    if task.tries >= min(2, self.notopen_max_tries):
                         logger.warning(
-                            "章节未开启: {}（前置章节均已完成，尝试 {} 次后跳过，可能是定时开放或教师锁定）",
+                            "章节未开启: {}（前置章节均已完成，确认 {} 次后跳过，可能是定时开放或教师锁定）",
                             task.point["title"], task.tries)
                         self.locked_tasks.append(task)
                         self.locked_indexes.add(task.index)
                         self.task_queue.task_done()
                         continue
-                    delay = 60 * 2 ** (task.tries - 1)
+                    delay = 30 * 2 ** (task.tries - 1)
                     logger.warning("章节未开启: {}（前置已完成，{} 秒后再试）", task.point["title"], delay)
                     time.sleep(delay)
                     self.in_queue.add(task.index)
@@ -496,7 +528,9 @@ class JobProcessor:
         for task in self.tasks:
             if task.index >= index:
                 break
-            if task.index in self.finished_indexes or task.index in self.failed_indexes or task.index in self.locked_indexes:
+            if (task.index in self.finished_indexes or task.index in self.failed_indexes
+                    or task.index in self.locked_indexes or task.index in self.skipped_indexes):
+                # 跳过/失败/锁定/已完成的章节都不再作为阻塞者，避免无限互相拉起
                 continue
             candidate = task
         return candidate
@@ -540,6 +574,16 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
 
     # 发现未开放章节, 根据配置处理
     if job_info.get("notOpen", False):
+        # 课程列表说该章节可进入(need_unlock 为假)但卡片页说未开放: 先确认平台是否已判完成
+        if not point.get("need_unlock"):
+            try:
+                _pt = chaoxing.get_course_point(course["courseId"], course["clazzId"], course["cpi"])
+                _fresh = next((x for x in _pt["points"] if str(x.get("id")) == str(point.get("id"))), None)
+            except Exception:
+                _fresh = None
+            if _fresh and _fresh.get("has_finished"):
+                logger.info(f"章节已由平台判定完成（卡片页滞后未开放）: {point['title']}")
+                return ChapterResult.SUCCESS
         return ChapterResult.NOT_OPEN
 
     # 任务点识别为 0 但章节要求有任务点: 不能直接当空章节, 也不能盲目判失败
@@ -568,10 +612,25 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
             logger.info(f"章节已由平台判定完成（任务点均已通过）: {point['title']}")
             return ChapterResult.SUCCESS
 
+        # 所有任务点都已通过、也补报过, 平台仍不认账: 属于平台数据异常, 记跳过而不是失败重跑
+        if _passed_jobs:
+            logger.warning(
+                f"任务点均已通过但平台未记完成（平台数据异常），已跳过统计: {point['title']}"
+                f"（jobCount={_expected}, 任务点={len(_passed_jobs)}）"
+            )
+            return ChapterResult.SKIPPED
+
         # 页面确实没有任何附件: 平台还没挂任务内容, 记为跳过而不是失败
         if job_info.get("emptyCard"):
             logger.warning(
                 f"章节页面无任务内容（平台未挂载任务点，jobCount={_expected}），已跳过统计: {point['title']}"
+            )
+            return ChapterResult.SKIPPED
+
+        # 只有资源没有任务点: 已打开学习页登记, 平台仍没记完成就跳过, 不是程序失败
+        if job_info.get("resourceOnly"):
+            logger.warning(
+                f"章节只有资源没有任务点（jobCount={_expected}），已打开学习页但平台未记完成，跳过统计: {point['title']}"
             )
             return ChapterResult.SKIPPED
 
@@ -611,9 +670,12 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
             _pt2 = chaoxing.get_course_point(course["courseId"], course["clazzId"], course["cpi"])
             _fin = next((x for x in _pt2["points"] if str(x.get("id")) == str(point.get("id"))), None)
         except Exception as _e:  # noqa: BLE001
-            logger.debug("章节完成状态复核失败: {}", _e)
-            return ChapterResult.SUCCESS
-        if _fin is None or _fin.get("has_finished"):
+            logger.warning("章节完成状态复核失败，按跳过处理: {} | {}", point["title"], _e)
+            return ChapterResult.SKIPPED
+        if _fin is None:
+            logger.warning("复核时查不到该章节，按跳过处理: {}", point["title"])
+            return ChapterResult.SKIPPED
+        if _fin.get("has_finished"):
             return ChapterResult.SUCCESS
         if _attempt == 0:
             continue
@@ -635,6 +697,11 @@ def process_course(chaoxing: Chaoxing, course:dict[str, Any], config: dict):
         course["courseId"], course["clazzId"], course["cpi"]
     )
 
+    # 章节为空: 多半是课程已结课/未开放/无权限, 直接跳过而不是空跑
+    if not point_list.get("points"):
+        logger.warning("课程没有可学习的章节（可能已结课或未开放），跳过: {}", course["title"])
+        return
+
     # 为了支持课程任务回滚, 采用下标方式遍历任务点
 
     _old_format_sizeof = tqdm.format_sizeof
@@ -653,35 +720,66 @@ def process_course(chaoxing: Chaoxing, course:dict[str, Any], config: dict):
     tqdm.format_sizeof = _old_format_sizeof
 
 def filter_courses(all_course, course_list):
-    """过滤要学习的课程"""
+    """过滤要学习的课程: 不传ID=全部, 传ID=只学这些; 已结束课程自动跳过"""
+    # 课程列表可能重复(主列表 + 文件夹列表), 按 courseId 去重; 只要有未结束的条目就保留它
+    _active_map, _ended_map = {}, {}
+    for _c in all_course:
+        _cid = _c["courseId"]
+        if _c.get("isEnded"):
+            _ended_map.setdefault(_cid, _c)
+        else:
+            _active_map.setdefault(_cid, _c)
+    for _cid in list(_ended_map):
+        if _cid in _active_map:
+            del _ended_map[_cid]
+    _active = list(_active_map.values())
+    _ended = list(_ended_map.values())
+    if _ended:
+        _names = "、".join(c["title"] for c in _ended[:5])
+        logger.warning(
+            "有 {} 门课程已结束，自动跳过: {}{}", len(_ended), _names,
+            " 等" if len(_ended) > 5 else "")
+
     if not course_list:
+        # 非交互环境(如 CI / 后台运行)无法输入, 直接学习全部课程
+        if not (sys.stdin and sys.stdin.isatty()):
+            logger.warning("未指定课程ID，将学习全部未结束课程（共 {} 门）", len(_active))
+            return _active
         # 手动输入要学习的课程ID列表
         print("*" * 10 + "课程列表" + "*" * 10)
-        for course in all_course:
+        for course in _active:
             print(f"ID: {course['courseId']} 课程名: {course['title']}")
         print("*" * 28)
         try:
             course_list = input(
-                "请输入想要学习的课程列表,以逗号分隔,例: 2151141,189191,198198\n"
+                "请输入想要学习的课程列表,以逗号分隔,例: 2151141,189191,198198\n（直接回车=学习全部）\n"
             ).split(",")
+        except (EOFError, KeyboardInterrupt):
+            logger.warning("未输入课程ID，将学习全部未结束课程（共 {} 门）", len(_active))
+            return _active
         except Exception as e:
             raise InputFormatError("输入格式错误") from e
+
     course_list = [str(course_id).strip() for course_id in course_list if str(course_id).strip()]
     if not course_list:
-        logger.warning("未指定课程ID，将学习全部课程")
-        return all_course
+        logger.warning("未指定课程ID，将学习全部未结束课程（共 {} 门）", len(_active))
+        return _active
 
-    # 筛选需要学习的课程
-    course_task = []
-    course_ids = []
-    for course in all_course:
-        if course["courseId"] in course_list and course["courseId"] not in course_ids:
-            course_task.append(course)
-            course_ids.append(course["courseId"])
-    
+    _active_ids = {c["courseId"] for c in _active}
+    _ended_ids = {c["courseId"] for c in _ended}
+    _want = list(dict.fromkeys(course_list))
+    _miss_ended = [i for i in _want if i in _ended_ids]
+    _miss_none = [i for i in _want if i not in _active_ids and i not in _ended_ids]
+    if _miss_ended:
+        logger.warning("指定课程已结束，跳过: {}", ", ".join(_miss_ended))
+
+    if _miss_none:
+        logger.warning("指定课程ID不存在或无权限，已忽略: {}", ", ".join(_miss_none))
+
+    course_task = [c for c in _active if c["courseId"] in set(_want)]
     if not course_task:
-        raise InputFormatError(f"未找到指定课程ID: {', '.join(course_list)}")
-    
+        logger.warning("没有可学习的课程（指定的课程均已结束或不存在），本次不做任何操作")
+        return []
     return course_task
 
 
@@ -702,7 +800,9 @@ def main():
     try:
         # 初始化配置
         common_config, tiku_config, notification_config = init_config()
-        configure_console_logger("DEBUG" if common_config.get("verbose", False) else "INFO")
+        _verbose = bool(common_config.get("verbose", False)) or str(
+            os.environ.get("CX_VERBOSE", "")).lower() in ("1", "true", "yes", "on")
+        configure_console_logger("DEBUG" if _verbose else "INFO")
         
         # 强制播放按照配置文件调节
         common_config["speed"] = min(2.0, max(1.0, common_config.get("speed", 1.0)))
@@ -730,18 +830,31 @@ def main():
         
         # 开始学习
         logger.info(f"课程列表过滤完毕, 当前课程任务数量: {len(course_task)}")
+        if not course_task:
+            logger.warning("没有需要学习的课程（已结束 / ID 不存在 / 账号下无课程），本次结束")
+            notification.send("chaoxing : 没有需要学习的课程")
+            return
         for course in course_task:
             process_course(chaoxing, course, common_config)
         
-        logger.info("所有课程学习任务已完成")
-        notification.send("chaoxing : 所有课程学习任务已完成")
-
-        if _TOTAL_STATS["failed"]:
+        _s = _TOTAL_STATS["success"]
+        _l = _TOTAL_STATS["locked"]
+        _k = _TOTAL_STATS["skipped"]
+        _f = _TOTAL_STATS["failed"]
+        logger.info("本次运行结束: 成功 {} / 未开启 {} / 跳过 {} / 失败 {}", _s, _l, _k, _f)
+        if _f:
             logger.error(
-                "本次有 {} 个章节失败，退出码设为 2，让 Actions 显式标红（避免绿勾掩盖失败）",
-                _TOTAL_STATS["failed"],
-            )
+                "本次有 {} 个章节失败，退出码设为 2，让 Actions 显式标红（避免绿勾掩盖失败）", _f)
+            notification.send(
+                f"chaoxing : 运行结束，有 {_f} 个章节失败（成功 {_s} / 未开启 {_l} / 跳过 {_k}）")
             raise SystemExit(2)
+        if _l or _k:
+            logger.warning("有 {} 个未开启、{} 个跳过章节，请检查日志", _l, _k)
+            notification.send(
+                f"chaoxing : 运行结束，成功 {_s} 个章节；未开启 {_l}；跳过 {_k}")
+        else:
+            logger.info("所有课程学习任务已完成")
+            notification.send("chaoxing : 所有课程学习任务已完成")
 
     except SystemExit as e:
         if e.code != 0:
@@ -749,6 +862,7 @@ def main():
         sys.exit(e.code)
     except KeyboardInterrupt as e:
         logger.error(f"错误: 程序被用户手动中断, {e}")
+        sys.exit(130)
     except BaseException as e:
         logger.error(f"错误: {type(e).__name__}: {e}")
         logger.error(traceback.format_exc())

@@ -5,6 +5,7 @@ import random
 import re
 import threading
 import time
+from urllib.parse import urljoin
 import uuid
 from difflib import SequenceMatcher
 from enum import Enum, IntEnum
@@ -31,7 +32,7 @@ from api.decode import (
     decode_course_folder,
     decode_questions_info,
 )
-from api.exceptions import MaxRetryExceeded
+from api.exceptions import LoginError, MaxRetryExceeded
 
 
 def get_timestamp():
@@ -255,9 +256,12 @@ class Chaoxing:
             "Referer": "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction?moocDomain=https://mooc1-1.chaoxing.com/mooc-ans",
         }
         _resp = _session.post(_url, headers=_headers, data=_data)
+        self._ensure_ok(_resp, "课程列表")
         # logger.trace(f"原始课程列表内容:\n{_resp.text}")
-        logger.info("课程列表读取完毕...")
         course_list = decode_course_list(_resp.text)
+        if not course_list:
+            logger.warning("课程列表解析结果为空，可能是登录态失效或账号下没有课程")
+        logger.info("课程列表读取完毕...")
 
         _interaction_url = "https://mooc2-ans.chaoxing.com/mooc2-ans/visit/interaction"
         _interaction_resp = _session.get(_interaction_url)
@@ -270,7 +274,9 @@ class Chaoxing:
                 "superstarClass": 0,
             }
             _resp = _session.post(_url, data=_data)
-            course_list += decode_course_list(_resp.text)
+            _resp_text = getattr(_resp, "text", "") or ""
+            if _resp_text:
+                course_list += decode_course_list(_resp_text)
         return course_list
 
     def get_activity_list(self, course: dict) -> list[dict]:
@@ -360,10 +366,14 @@ class Chaoxing:
         logger.trace("URL: " + _url)
         logger.trace("开始读取课程所有章节...")
         _resp = _session.get(_url)
+        self._ensure_ok(_resp, "课程章节")
 
         logger.trace(f"原始章节列表内容:\n{_resp.text}")
+        _decoded = decode_course_point(_resp.text)
+        if not _decoded.get("points"):
+            logger.warning("课程章节解析结果为空，可能是登录态失效或课程已删除")
         logger.info("课程章节读取成功...")
-        return decode_course_point(_resp.text)
+        return _decoded
 
     def get_job_list(self, course: dict, point: dict) -> tuple[list[dict], dict]:
         _session = SessionManager.get_session()
@@ -401,21 +411,17 @@ class Chaoxing:
             job_list += _job_list
             job_info.update(_job_info)
 
+        # 纯资源章节(附件里没有任何 job=true 的任务点): 平台只认「打开过学习页」,
+        # 文档/视频这类资源上报一律返回「无效的请求参数」, 直接走 studentstudyAjax
+        # 重要: 只要解析出真实任务点(job_list 非空)就按任务点处理;
+        # realJobCount 会被后续 num 的空模板页覆盖成 0, 不能据此丢弃已解析的任务点。
         if not job_list:
+            logger.info("章节只有资源没有任务点, 打开学习页登记完成: {}", point["title"])
             self.study_emptypage(course, point)
-        else:
-            try:
-                _expect = int(point.get("jobCount") or 0)
-            except (TypeError, ValueError):
-                _expect = 0
-            if _expect > len(job_list):
-                logger.warning(
-                    f"任务点数量不符: 章节应有 {_expect} 个, 实际识别 {len(job_list)} 个, "
-                    f"已识别类型: {[j['type'] for j in job_list]}"
-                )
-
-        logger.trace(f"原始任务点列表内容:\n{_resp.text}")
-        logger.info("章节任务点读取成功...")
+            job_list = []
+        elif int(point.get("jobCount") or 0) > 0 and len(job_list) != int(point["jobCount"]):
+            logger.warning("章节任务点数量与平台不一致: {} (平台={}, 解析={})",
+                           point["title"], point["jobCount"], len(job_list))
 
         return job_list, job_info
 
@@ -504,7 +510,7 @@ class Chaoxing:
                 resp = _session.get(_url, params=params, headers=headers)
                 if resp.status_code == 200:
                     logger.trace(resp.text)
-                    return resp.json()["isPassed"], 200
+                    return self._passed_of(resp), 200
                 # elif resp.ok:
                 #    # TODO: 处理验证码
                 #    pass
@@ -520,7 +526,7 @@ class Chaoxing:
 
         if resp.status_code == 200:
             logger.trace(resp.text)
-            return resp.json()["isPassed"], 200
+            return self._passed_of(resp), 200
 
         elif resp.status_code == 403:
             logger.debug(
@@ -530,7 +536,7 @@ class Chaoxing:
             )
 
             # 若出现两个rt参数都返回403的情况, 则跳过当前任务
-            logger.error("出现403报错, 尝试修复无效, 正在跳过当前任务点...")
+            logger.warning("视频进度上报403(非任务点或已失效), 跳过当前任务点...")
             logger.error("请求url: {}", resp.url)
             logger.error("请求头: {}", dict(_session.headers) | headers)
             return False, 403
@@ -626,7 +632,12 @@ class Chaoxing:
             logger.info("任务瞬间完成: {}", _job['name'])
             return StudyResult.SUCCESS
 
+        _loop_start = time.time()
+        _max_wall = max(900, duration * 4)
         while not passed:
+            if time.time() - _loop_start > _max_wall:
+                logger.error("视频任务超时未完成（已等待 {}s），中止: {}", int(time.time() - _loop_start), _job["name"])
+                return StudyResult.ERROR
             # Sometimes the last request needs to be sent several times to complete the task
             if play_time - last_log_time >= wait_time or play_time == duration:
 
@@ -733,7 +744,20 @@ class Chaoxing:
         )
         _resp = _session.get(_url)
         self.vision_log(_course, _job)
-        return StudyResult.SUCCESS if _resp.status_code == 200 else StudyResult.ERROR
+        if _resp.status_code != 200:
+            logger.warning("插图任务点上报失败: {} 状态码 {}", _job.get("name", ""), _resp.status_code)
+            return StudyResult.ERROR
+        try:
+            _body = _resp.json()
+        except ValueError:
+            _body = None
+        if not isinstance(_body, dict):
+            logger.warning("插图任务点上报返回非 JSON，无法确认是否登记: {}", _job.get("name", ""))
+            return StudyResult.SKIP
+        if _body.get("status") is False or str(_body.get("status")).lower() in ("false", "0"):
+            logger.warning("插图任务点平台未登记完成: {} ({})", _job.get("name", ""), _body.get("msg"))
+            return StudyResult.SKIP
+        return StudyResult.SUCCESS
 
     def vision_probe_point(self, _course, _point, images=None, kind: str = "task_point") -> dict:
         """视觉兜底：对章节点做归类与摘要，结果只用于日志/报告，不改变完成状态"""
@@ -1040,11 +1064,33 @@ class Chaoxing:
         # 已提交过的测验会 302 到批阅页，此时不该重复作答，按已完成处理
         try:
             _probe = _session.get(_url, params=_work_params)
+            if _probe.status_code == 403:
+                logger.warning(f"章节测验无访问权限(403)，跳过: {_job.get('name', '')}")
+                return StudyResult.SKIP
             _probe_url = str(getattr(_probe, "url", "") or "")
             _probe_text = getattr(_probe, "text", "") or ""
             if "selectWorkQuestionYiPiYue" in _probe_url or "查看已批阅作业" in _probe_text:
                 logger.info(f"章节测验已提交(已批阅)，跳过作答: {_job.get('name', '')}")
                 return StudyResult.SUCCESS
+            # 已作答页面只给「重做」入口, 平台仍可能拒绝重做(次数用尽/已截止), 此时再提交必然失败
+            if "function reediter(" in _probe_text or "function reediter (" in _probe_text:
+                _redo = re.search(
+                    r'function\s+reediter\s*\(\s*\)\s*\{[^}]*?location\.href\s*=\s*"([^"]+)"', _probe_text
+                )
+                if _redo:
+                    try:
+                        _redo_resp = _session.get(
+                            urljoin("https://mooc1.chaoxing.com", _redo.group(1)),
+                            headers={"Referer": _probe_url or _url},
+                        )
+                        _redo_text = getattr(_redo_resp, "text", "") or ""
+                        if "提交失败" in _redo_text or "已截止" in _redo_text or "不允许" in _redo_text:
+                            logger.warning(
+                                f"章节测验已提交且平台拒绝重做（{_job.get('name') or _job.get('jobid', '')}），跳过"
+                            )
+                            return StudyResult.SKIP
+                    except RequestException:
+                        pass
         except RequestException:
             pass
 
@@ -1059,7 +1105,27 @@ class Chaoxing:
             final_resp, questions = fetch_response()
         except Exception as e:
             logger.error(f"请求失败: {e}")
+            # 页面 200 但没有题目卡片（未开放、已截止、空壳页）, 记跳过而不是反复重试
+            _plain = None
+            try:
+                _plain = _session.get(_url, params=_work_params)
+            except RequestException:
+                _plain = None
+            if _plain is not None and getattr(_plain, "status_code", 0) == 403:
+                logger.warning(f"章节测验无访问权限(403)，跳过: {_job.get('name', '')}")
+                return StudyResult.SKIP
+            if _plain is not None and getattr(_plain, "status_code", 0) == 200:
+                _text = getattr(_plain, "text", "") or ""
+                if not self._has_question_body(_text):
+                    logger.warning(
+                        f"章节测验页面无题目（可能未开放/已截止/已批阅），跳过: {_job.get('name', '')}"
+                    )
+                    return StudyResult.SKIP
             return StudyResult.ERROR
+
+        if not questions.get("questions"):
+            logger.warning(f"章节测验解析到 0 道题，跳过: {_job.get('name', '')}")
+            return StudyResult.SKIP
 
         _ORIGIN_HTML_CONTENT = final_resp.text  # 用于配合输出网页源码, 帮助修复#391错误
 
@@ -1107,9 +1173,13 @@ class Chaoxing:
             questions["pyFlag"] = "1"
         elif cover_rate >= self.tiku.COVER_RATE * 100 or self.rollback_times >= 1:
             questions["pyFlag"] = ""
+        elif getattr(self.tiku, "SUBMIT_ON_LOW_COVER", True):
+            questions["pyFlag"] = ""
+            logger.warning(
+                f"章节检测覆盖率 {cover_rate:.0f}% 低于阈值，按 submit_on_low_cover 强制提交（否则章节无法完成）")
         else:
             questions["pyFlag"] = "1"
-            logger.info(f"章节检测题库覆盖率低于{self.tiku.COVER_RATE * 100:.0f}%，不予提交")
+            logger.warning(f"章节检测覆盖率低于{self.tiku.COVER_RATE * 100:.0f}%，只保存不提交（章节可能无法完成）")
         # 组建提交表单
         if questions["pyFlag"] == "1":
             for q in questions["questions"]:
@@ -1130,6 +1200,21 @@ class Chaoxing:
                 )
 
         del questions["questions"]
+
+        # 有的页面（重做/批阅页）不输出隐藏域, 提交前按当前课程信息补齐必需字段
+        for _key, _val in (
+            ("courseId", _course["courseId"]),
+            ("classId", _course["clazzId"]),
+            ("knowledgeid", str(_job_info.get("knowledgeid", ""))),
+            ("cpi", _job_info.get("cpi", "")),
+            ("enc", _job.get("enc", "")),
+            ("mooc2", "1"),
+            ("api", "1"),
+            ("ut", "s"),
+            ("type", ""),
+        ):
+            if not questions.get(_key):
+                questions[_key] = _val
 
         res = _session.post(
             "https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNew",
@@ -1226,12 +1311,15 @@ class Chaoxing:
             logger.error(f"讨论话题参数缺失: {_title}")
             return StudyResult.ERROR
 
+        _ids = self._identity_ids(_html)
         if re.search(r'"lock_reply"\s*:\s*"?1"?(?!\d)', _html):
-            logger.info(f"讨论已结束，无需回复: {_title}")
-            return StudyResult.SUCCESS
+            if _ids and self._has_replied(_session, _bbsid, _uuid, _ids):
+                logger.info(f"讨论已回复过（话题已锁定）: {_title}")
+                return StudyResult.SUCCESS
+            logger.warning(f"讨论已锁定且未查到本人回复，平台不允许再回复: {_title}")
+            return StudyResult.SKIP
 
-        _puid = self._pick(r'"puid"\s*:\s*"?(\d+)', _html)
-        if _puid and self._has_replied(_session, _bbsid, _uuid, _puid):
+        if _ids and self._has_replied(_session, _bbsid, _uuid, _ids):
             logger.info(f"讨论已回复过，跳过: {_title}")
             return StudyResult.SUCCESS
 
@@ -1273,38 +1361,73 @@ class Chaoxing:
                 _msg = str(_json.get("msg") or "")
                 _reply = ((_json.get("datas") or {}).get("reply") or {})
                 _author = _reply.get("createrPuid") or _reply.get("puid") or _reply.get("uid")
-                if _json.get("status") and (not _author or str(_author) == str(_puid)):
-                    if self._has_replied(_session, _bbsid, _uuid, _puid):
+                if _json.get("status") and (not _author or str(_author) in {str(_x) for _x in _ids}):
+                    if self._wait_replied(_session, _bbsid, _uuid, _ids):
                         logger.info(f"讨论回复成功: {_title}")
                         return StudyResult.SUCCESS
+                    if "最多回复" in _msg or "已经回复" in _msg:
+                        logger.warning(f"讨论已达回复上限且未查到本人楼层，无法完成: {_title}")
+                        return StudyResult.ERROR
                     logger.warning(f"讨论回复返回成功但未查到本人楼层，换 uuid 重试: {_title}")
                     continue
                 if "最多回复" in _msg or "已经回复" in _msg:
-                    logger.info(f"讨论已到达回复上限，视作完成: {_title}")
-                    return StudyResult.SUCCESS
-                break
+                    break
         except (RequestException, ValueError) as e:
             logger.error(f"讨论回复失败: {e}")
             return StudyResult.ERROR
 
         _msg = str(_json.get("msg") or "")
-        if _json.get("status") and not _puid:
-            logger.info(f"讨论回复成功: {_title}")
+        if self._wait_replied(_session, _bbsid, _uuid, _ids):
+            logger.info(f"讨论回复成功（回读确认）: {_title}")
             return StudyResult.SUCCESS
         if "最多回复" in _msg or "已经回复" in _msg:
-            logger.info(f"讨论已到达回复上限，视作完成: {_title}")
-            return StudyResult.SUCCESS
+            logger.warning(f"讨论已达回复上限且未查到本人楼层，无法完成: {_title}")
+            return StudyResult.ERROR
         logger.error(f"讨论回复失败: {_msg}")
         return StudyResult.ERROR
+
+    @staticmethod
+    def _passed_of(_resp) -> bool:
+        """安全读取视频进度上报的 isPassed, 避免 KeyError 把进程带崩"""
+        try:
+            _body = _resp.json()
+        except ValueError:
+            logger.warning("视频进度上报返回非 JSON, 按未通过处理: {}", (getattr(_resp, "text", "") or "")[:120])
+            return False
+        if not isinstance(_body, dict):
+            return False
+        if "isPassed" not in _body:
+            logger.warning("视频进度上报响应缺少 isPassed 字段: {}", str(_body.get("msg", ""))[:80])
+            return False
+        return bool(_body.get("isPassed"))
+
+    @staticmethod
+    def _ensure_ok(_resp, _what: str):
+        """校验响应真的是业务页面，而不是登录页/错误页"""
+        _code = getattr(_resp, "status_code", 0)
+        _text = (getattr(_resp, "text", "") or "")[:20000]
+        if _code != 200:
+            raise LoginError(f"{_what}请求失败, 状态码 {_code}")
+        if "passport2.chaoxing.com" in _text and "login" in _text.lower():
+            raise LoginError(f"{_what}返回登录页, 登录态可能已失效")
+        if "请先登录" in _text or "用户登录" in _text:
+            raise LoginError(f"{_what}提示需要登录, 登录态可能已失效")
 
     @staticmethod
     def _pick(pattern: str, text: str) -> str:
         _match = re.search(pattern, text)
         return _match.group(1) if _match else ""
 
-    def _has_replied(self, _session, _bbsid: str, _uuid: str, _puid: str) -> bool:
-        """翻回复列表，看有没有自己的楼层"""
-        if not _puid:
+    @staticmethod
+    def _has_question_body(text: str) -> bool:
+        """页面里是否真的有题目卡片"""
+        return bool(text) and ("singleQuesId" in text or 'class="TiMu' in text)
+
+    def _has_replied(self, _session, _bbsid: str, _uuid: str, _identity) -> bool:
+        """翻回复列表, 看有没有本人的楼层"""
+        _raw = _identity if isinstance(_identity, (list, tuple, set)) else [_identity]
+        _ids = {str(_x) for _x in _raw if _x}
+        if not _ids:
             return False
         _last = 0
         for _ in range(8):
@@ -1319,9 +1442,9 @@ class Chaoxing:
                 return False
             _list = _data.get("datas") or []
             for _item in _list:
-                _item_puid = _item.get("puid") or _item.get("uid")
-                if str(_item_puid) == str(_puid):
-                    return True
+                for _key in ("puid", "uid", "createrPuid", "createrUid"):
+                    if _item.get(_key) is not None and str(_item.get(_key)) in _ids:
+                        return True
             if not _list:
                 return False
             _poff = _data.get("poff")
@@ -1332,6 +1455,31 @@ class Chaoxing:
                 return False
             _last = _next
         return False
+
+    def _wait_replied(self, _session, _bbsid: str, _uuid: str, _identity, attempts: int = 3,
+                      delay: float = 2.5) -> bool:
+        """回复列表有刷新延迟, 多等几次再判定, 避免刚发完就误判失败"""
+        for _i in range(attempts):
+            if self._has_replied(_session, _bbsid, _uuid, _identity):
+                return True
+            if _i + 1 < attempts:
+                time.sleep(delay)
+        return False
+
+    @staticmethod
+    def _identity_ids(_html: str) -> list:
+        """从话题页里取本人标识(puid 优先, 取不到退回 uid)"""
+        _html = _html or ""
+        _puid, _uid = [], []
+        for _m in re.finditer(r'"puid"\s*:\s*"?(\d+)', _html):
+            if _m.group(1) not in _puid:
+                _puid.append(_m.group(1))
+        if _puid:
+            return _puid
+        for _m in re.finditer(r'"uid"\s*:\s*"?(\d+)', _html):
+            if _m.group(1) not in _uid:
+                _uid.append(_m.group(1))
+        return _uid
 
     def study_read(self, _course, _job, _job_info) -> StudyResult:
         """
