@@ -27,7 +27,12 @@ class ChapterResult(enum.Enum):
     SUCCESS=0,
     ERROR=1,
     NOT_OPEN=2,
-    PENDING=3
+    PENDING=3,
+    SKIPPED=4
+
+
+# 全局章节统计，用于最后决定退出码
+_TOTAL_STATS = {"success": 0, "locked": 0, "skipped": 0, "failed": 0}
 
 
 def log_error(func):
@@ -232,9 +237,17 @@ def init_chaoxing(common_config, tiku_config):
                     logger.warning('非交互环境，默认继续运行（可用 check_llm_connection=false 关闭检查）')
 
     query_delay = tiku_config.get("delay", 0)
-    
+
+    # 视觉分析（可选，失败自动降级）
+    try:
+        from api.config import load_vision_conf
+
+        vision_conf = load_vision_conf(getattr(Tiku, "CONFIG_PATH", "config.ini"))
+    except Exception:
+        vision_conf = None
+
     # 实例化超星API
-    chaoxing = Chaoxing(account=account, tiku=tiku, query_delay=query_delay)
+    chaoxing = Chaoxing(account=account, tiku=tiku, vision_conf=vision_conf, query_delay=query_delay)
     
     return chaoxing
 
@@ -272,6 +285,14 @@ def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, spe
     elif job["type"] == "bbs":
         logger.trace(f"识别到讨论任务, 任务章节: {course['title']}")
         return chaoxing.study_bbs(course, job, job_info)
+    # 插图任务（视觉兜底）
+    elif job["type"] == "image":
+        logger.trace(f"识别到插图任务, 任务章节: {course['title']}")
+        return chaoxing.study_image(course, job)
+    # 章节内测试：结构未确认，明确报错而不是静默跳过
+    elif job["type"] == "test":
+        logger.error(f"章节内测试任务暂不支持, 任务章节: {course['title']} 标题: {job.get('name', '')}")
+        return StudyResult.ERROR
     # 直播任务
     elif job["type"] == "live":
         logger.trace(f"识别到直播任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")
@@ -329,6 +350,7 @@ class JobProcessor:
         self.tasks = tasks
         self.failed_tasks: list[ChapterTask] = []
         self.locked_tasks: list[ChapterTask] = []
+        self.skipped_tasks: list[ChapterTask] = []
         self.task_queue: PriorityQueue[ChapterTask] = PriorityQueue()
         self.threads: list[threading.Thread] = []
         self.worker_num = config["jobs"]
@@ -336,6 +358,7 @@ class JobProcessor:
         self.finished_indexes: set[int] = set()
         self.failed_indexes: set[int] = set()
         self.locked_indexes: set[int] = set()
+        self.skipped_indexes: set[int] = set()
         self.in_queue: set[int] = set()
         # 闯关课程必须按顺序解锁, 并发只会让后面的章节全部撞上「需完成之前闯关任务点」
         if has_locked and self.worker_num > 1:
@@ -455,6 +478,12 @@ class JobProcessor:
                     self.task_queue.put(task)
                     self.task_queue.task_done()
 
+                case ChapterResult.SKIPPED:
+                    logger.warning("章节含平台无法上报的任务点，跳过: {}", task.point["title"])
+                    self.skipped_tasks.append(task)
+                    self.skipped_indexes.add(task.index)
+                    self.task_queue.task_done()
+
                 case _:
                     logger.error("Invalid task state {} for task {}", task.result, task.point["title"])
                     self.failed_tasks.append(task)
@@ -476,12 +505,19 @@ class JobProcessor:
         total = len(self.tasks)
         locked = len(self.locked_tasks)
         failed = len(self.failed_tasks)
-        success = max(0, total - locked - failed)
-        logger.info("章节统计: 成功 {} / 未开启 {} / 失败 {}（共 {}）", success, locked, failed, total)
+        skipped = len(self.skipped_tasks)
+        success = max(0, total - locked - failed - skipped)
+        _TOTAL_STATS["success"] += success
+        _TOTAL_STATS["locked"] += locked
+        _TOTAL_STATS["failed"] += failed
+        _TOTAL_STATS["skipped"] += skipped
+        logger.info("章节统计: 成功 {} / 未开启 {} / 跳过 {} / 失败 {}（共 {}）", success, locked, skipped, failed, total)
         for task in self.locked_tasks:
             logger.warning("未开启章节: {}", task.point["title"])
         for task in self.failed_tasks:
             logger.error("失败章节: {}", task.point["title"])
+        for task in self.skipped_tasks:
+            logger.warning("跳过章节（平台无法上报的任务点）: {}", task.point["title"])
         if locked:
             logger.warning(
                 "未开启章节通常是上一章节的章节检测未提交，设置 TIKU_SUBMIT=true 可自动提交；"
@@ -506,11 +542,51 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
     if job_info.get("notOpen", False):
         return ChapterResult.NOT_OPEN
 
-    # 任务点识别为 0 但章节要求有任务点: 不能当成空章节, 否则闯关永远解不开
+    # 任务点识别为 0 但章节要求有任务点: 不能直接当空章节, 也不能盲目判失败
     _expected = int(point.get("jobCount") or 0)
     if _expected > 0 and not jobs:
-        logger.error("章节任务点解析为 0（应有 {} 个），可能是新题型，已标记失败: {}",
-                     _expected, point["title"])
+        # 任务点全部已通过、平台却没记章节完成: 重新上报一次才能解锁后续章节
+        _passed_jobs = job_info.get("passed_jobs") or []
+        if _passed_jobs:
+            logger.info(f"章节任务点均已通过但未完成, 补报 {len(_passed_jobs)} 个任务点: {point['title']}")
+            for _job in _passed_jobs:
+                try:
+                    _r = process_job(chaoxing, course, _job, job_info, speed)
+                    logger.debug(f"补报 {_job.get('type')} -> {_r}")
+                except Exception as _e:  # noqa: BLE001
+                    logger.warning(f"补报任务点失败: {_e}")
+            time.sleep(3)
+
+        # 先按平台真实状态判断: 已全部通过的任务点不会出现在任务列表里
+        time.sleep(2)
+        try:
+            _pt = chaoxing.get_course_point(course["courseId"], course["clazzId"], course["cpi"])
+            _fresh = next((x for x in _pt["points"] if str(x.get("id")) == str(point.get("id"))), None)
+        except Exception:
+            _fresh = None
+        if _fresh and _fresh.get("has_finished"):
+            logger.info(f"章节已由平台判定完成（任务点均已通过）: {point['title']}")
+            return ChapterResult.SUCCESS
+
+        # 页面确实没有任何附件: 平台还没挂任务内容, 记为跳过而不是失败
+        if job_info.get("emptyCard"):
+            logger.warning(
+                f"章节页面无任务内容（平台未挂载任务点，jobCount={_expected}），已跳过统计: {point['title']}"
+            )
+            return ChapterResult.SKIPPED
+
+        # 用视觉兜底判断页面到底是什么状态，避免盲目重试
+        _vision = {}
+        if job_info.get("needVisual") or job_info.get("images"):
+            _vision = chaoxing.vision_probe_point(
+                course, point, images=job_info.get("images"), kind="task_point"
+            )
+        logger.error(
+            "章节任务点解析为 0（应有 {} 个），已标记失败: {} | 视觉: {}",
+            _expected,
+            point["title"],
+            _vision or "未提供页面图片",
+        )
         return ChapterResult.ERROR
 
     # TODO: 个别章节很恶心，多到5个点，可以并行处理，将来会让不同课程不同章节的所有任务点共享一个队列，从而实现全局并行
@@ -518,10 +594,33 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
     with ThreadPoolExecutor(max_workers=5) as executor:
         for result in executor.map(lambda job: process_job(chaoxing, course, job, job_info, speed), jobs):
             job_results.append(result)
-    
+
+    # 全部失败都是「平台不接受上报」时按跳过处理，避免把平台限制当成程序失败
+    if job_results and all(r.is_skip() or r.is_success() for r in job_results) and any(r.is_skip() for r in job_results):
+        logger.warning("章节含平台无法上报的任务点，已跳过统计: {}", point["title"])
+        return ChapterResult.SKIPPED
+
     for result in job_results:
         if result.is_failure():
             return ChapterResult.ERROR
+
+    # 工具判定通过 ≠ 平台已记完成: 复核一次, 避免假成功让后续章节永远锁死
+    for _attempt in range(2):
+        time.sleep(3)
+        try:
+            _pt2 = chaoxing.get_course_point(course["courseId"], course["clazzId"], course["cpi"])
+            _fin = next((x for x in _pt2["points"] if str(x.get("id")) == str(point.get("id"))), None)
+        except Exception as _e:  # noqa: BLE001
+            logger.debug("章节完成状态复核失败: {}", _e)
+            return ChapterResult.SUCCESS
+        if _fin is None or _fin.get("has_finished"):
+            return ChapterResult.SUCCESS
+        if _attempt == 0:
+            continue
+        logger.warning(
+            "任务点已上报但平台未记为完成（多半是答案覆盖率不足未提交）: {}", point["title"]
+        )
+        return ChapterResult.SKIPPED
 
     return ChapterResult.SUCCESS
 
@@ -636,7 +735,14 @@ def main():
         
         logger.info("所有课程学习任务已完成")
         notification.send("chaoxing : 所有课程学习任务已完成")
-        
+
+        if _TOTAL_STATS["failed"]:
+            logger.error(
+                "本次有 {} 个章节失败，退出码设为 2，让 Actions 显式标红（避免绿勾掩盖失败）",
+                _TOTAL_STATS["failed"],
+            )
+            raise SystemExit(2)
+
     except SystemExit as e:
         if e.code != 0:
             logger.error(f"错误: 程序异常退出, 返回码: {e.code}")

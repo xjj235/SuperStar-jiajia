@@ -167,3 +167,7 @@ question_bank.sqlite3
 # 模板配置必须入库
 !config_template.ini
 
+
+# 视觉分析运行时产物
+vision_cache.json
+vision_report.json

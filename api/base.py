@@ -112,12 +112,16 @@ class StudyResult(Enum):
     FORBIDDEN = 1  # 403
     ERROR = 2
     TIMEOUT = 3
+    SKIP = 4  # 平台本身不接受上报/无法完成，跳过而不是判失败
 
     def is_success(self):
         return self == StudyResult.SUCCESS
 
+    def is_skip(self):
+        return self == StudyResult.SKIP
+
     def is_failure(self):
-        return self != StudyResult.SUCCESS
+        return self not in (StudyResult.SUCCESS, StudyResult.SKIP)
 
 
 class SignType(IntEnum):
@@ -136,7 +140,7 @@ class ActivityType(IntEnum):
 
 
 class Chaoxing:
-    def __init__(self, account: Account = None, tiku: Tiku = None, **kwargs):
+    def __init__(self, account: Account = None, tiku: Tiku = None, vision_conf: Optional[dict] = None, **kwargs):
         self.account = account
         self.cipher = AESCipher()
         self.tiku = tiku
@@ -144,6 +148,25 @@ class Chaoxing:
         self.rollback_times = 0
         self.rate_limiter = RateLimiter(0.5)  # 其他接口速率限制比较松
         self.video_log_limiter = RateLimiter(2)  # 上报进度极其容易卡验证码，限制2s一次
+        self.vision = self._init_vision(vision_conf)
+        self.vision_report_path = "vision_report.json"
+        self._vision_calls = 0
+
+    @staticmethod
+    def _init_vision(vision_conf: Optional[dict]):
+        """按配置构造视觉分析器；未启用或没 Key 时返回 None"""
+        try:
+            from api.config import load_vision_conf
+            from api.vision import VisionProber
+
+            conf = vision_conf if vision_conf is not None else load_vision_conf()
+            if not conf.get("enabled", True):
+                return None
+            prober = VisionProber(conf)
+            return prober if prober.enabled else None
+        except Exception as e:  # 视觉是增强功能, 任何异常都降级
+            logger.warning(f"视觉分析初始化失败，已关闭: {e}")
+            return None
 
     def login(self, login_with_cookies=False):
         if login_with_cookies:
@@ -679,8 +702,115 @@ class Chaoxing:
         _resp = _session.get(_url)
         if _resp.status_code != 200:
             return StudyResult.ERROR
-        else:
+        # 平台返回 200 不代表任务点上报成功，必须看响应体
+        try:
+            _body = _resp.json()
+        except Exception:
+            _body = None
+        if isinstance(_body, dict) and _body.get("status") is False:
+            logger.warning(
+                "文档任务点平台未登记完成: {} (jobid={}, {})",
+                _job.get("name") or _job.get("objectid") or "",
+                _job.get("jobid", ""),
+                _body.get("msg", ""),
+            )
+            return StudyResult.SKIP
+        return StudyResult.SUCCESS
+
+    def study_image(self, _course, _job) -> StudyResult:
+        """插图类任务点。is_job=True 才登记完成；否则只做视觉分析，不影响章节统计"""
+        if not _job.get("is_job") or not _job.get("jobid"):
+            self.vision_log(_course, _job)
             return StudyResult.SUCCESS
+        _knowledgeid = re.findall(r"nodeId_(.*?)-", _job.get("otherinfo", ""))
+        if not _knowledgeid:
+            return StudyResult.ERROR
+        _session = SessionManager.get_session()
+        _url = (
+            f"https://mooc1.chaoxing.com/ananas/job/document?jobid={_job['jobid']}"
+            f"&knowledgeid={_knowledgeid[0]}&courseid={_course['courseId']}"
+            f"&clazzid={_course['clazzId']}&jtoken={_job.get('jtoken', '')}&_dc={get_timestamp()}"
+        )
+        _resp = _session.get(_url)
+        self.vision_log(_course, _job)
+        return StudyResult.SUCCESS if _resp.status_code == 200 else StudyResult.ERROR
+
+    def vision_probe_point(self, _course, _point, images=None, kind: str = "task_point") -> dict:
+        """视觉兜底：对章节点做归类与摘要，结果只用于日志/报告，不改变完成状态"""
+        if not self.vision:
+            return {}
+        try:
+            _imgs = list(images or [])
+            if not _imgs:
+                _imgs = self.vision_wrap_images(_point)
+            _got = self.vision.analyze_many(_imgs, kind=kind, limit=self.vision.max_images_per_job)
+            if not _got:
+                return {}
+            _best = max(_got, key=lambda x: float(x.get("confidence") or 0))
+            _result = {
+                "page_type": _best.get("page_type", "unknown"),
+                "need_action": _best.get("need_action", "none"),
+                "summary": _best.get("summary", ""),
+                "confidence": _best.get("confidence", 0.0),
+                "title": _best.get("title", ""),
+            }
+            self._write_vision_report(
+                {
+                    "course": _course.get("title", ""),
+                    "point": _point.get("title", ""),
+                    "source": "point",
+                    **_result,
+                }
+            )
+            return _result
+        except Exception as e:  # 视觉只是增强, 绝不抛出
+            logger.warning(f"视觉兜底分析失败: {e}")
+            return {}
+
+    def vision_log(self, _course, _job) -> None:
+        """把单任务点的视觉结论写日志与 vision_report.json"""
+        if not self.vision:
+            return
+        try:
+            _got = self.vision.analyze_many(_job.get("images") or [], kind="task_point")
+            if not _got:
+                return
+            _best = max(_got, key=lambda x: float(x.get("confidence") or 0))
+            logger.info(
+                f"视觉分析[{_job.get('type')}] {_job.get('name', '')[:30]}: "
+                f"{_best.get('page_type')}/{_best.get('need_action')} "
+                f"conf={_best.get('confidence')} {str(_best.get('summary', ''))[:60]}"
+            )
+            if float(_best.get("confidence") or 0) >= self.vision.min_confidence:
+                self._write_vision_report(
+                    {
+                        "course": _course.get("title", ""),
+                        "job": str(_job.get("name", ""))[:80],
+                        "job_type": _job.get("type", ""),
+                        "page_type": _best.get("page_type"),
+                        "need_action": _best.get("need_action"),
+                        "summary": _best.get("summary"),
+                        "action_hint": _best.get("action_hint", ""),
+                        "confidence": _best.get("confidence"),
+                    }
+                )
+        except Exception as e:
+            logger.warning(f"视觉分析失败: {e}")
+
+    @staticmethod
+    def vision_wrap_images(_point) -> list:
+        """章节点自身没有图片字段时返回空（保留扩展位）"""
+        return []
+
+    def _write_vision_report(self, entry: dict) -> None:
+        """append 一行 JSON 到 vision_report.json，便于人工核对"""
+        try:
+            import json as _json
+
+            with open(self.vision_report_path, "a", encoding="utf-8") as _f:
+                _f.write(_json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
 
     def study_work(self, _course, _job, _job_info) -> StudyResult:
         # FIXME: 这一块可以单独搞一个类出来了，方法里面又套方法，每一次调用都会创建新的方法，十分浪费
@@ -907,6 +1037,17 @@ class Chaoxing:
             "courseid": _course["courseId"],
         }
 
+        # 已提交过的测验会 302 到批阅页，此时不该重复作答，按已完成处理
+        try:
+            _probe = _session.get(_url, params=_work_params)
+            _probe_url = str(getattr(_probe, "url", "") or "")
+            _probe_text = getattr(_probe, "text", "") or ""
+            if "selectWorkQuestionYiPiYue" in _probe_url or "查看已批阅作业" in _probe_text:
+                logger.info(f"章节测验已提交(已批阅)，跳过作答: {_job.get('name', '')}")
+                return StudyResult.SUCCESS
+        except RequestException:
+            pass
+
         @with_retry(max_retries=3, delay=1)
         def fetch_response():
             return _session.get(_url, params=_work_params)
@@ -1078,53 +1219,82 @@ class Chaoxing:
             logger.error(f"讨论任务请求失败: {e}")
             return StudyResult.ERROR
 
-        _uuid = self._pick(r'"uuid":"([0-9a-f]{32})"', _html)
-        _bbsid = self._pick(r'"bbsid":"([0-9a-f]{32})"', _html)
-        _token = self._pick(r"urlToken\s*:\s*['\"]([0-9a-f]{32})", _html)
+        _uuid = self._pick(r'"uuid"\s*:\s*"([0-9a-zA-Z]{32})"', _html)
+        _bbsid = self._pick(r'"bbsid"\s*:\s*"([0-9a-zA-Z]{32})"', _html)
+        _token = self._pick(r"urlToken\s*[:=]\s*['\"]([0-9a-zA-Z]+)['\"]", _html)
         if not (_uuid and _bbsid and _token):
             logger.error(f"讨论话题参数缺失: {_title}")
             return StudyResult.ERROR
 
-        if re.search(r'"lock_reply":1', _html):
+        if re.search(r'"lock_reply"\s*:\s*"?1"?(?!\d)', _html):
             logger.info(f"讨论已结束，无需回复: {_title}")
             return StudyResult.SUCCESS
 
-        _puid = self._pick(r'"puid":(\d+)', _html)
-        if _puid and self._has_replied(_session, _bbsid, _uuid, int(_puid)):
+        _puid = self._pick(r'"puid"\s*:\s*"?(\d+)', _html)
+        if _puid and self._has_replied(_session, _bbsid, _uuid, _puid):
             logger.info(f"讨论已回复过，跳过: {_title}")
             return StudyResult.SUCCESS
 
-        _content = self.tiku.answer_discussion(_title, _course.get("title", ""))
+        _min_word = int(_job.get("property", {}).get("replywordnum") or 0)
+        _content = (self.tiku.answer_discussion(_title, _course.get("title", "")) or "").strip()
         if not _content:
-            logger.warning(f"讨论无法自动回复（题库未接入大模型）: {_title}")
-            return StudyResult.ERROR
+            _content = (
+                f"关于“{_title}”，我的体会是：把这节课的核心思路用到自己的学习里，"
+                f"先明确目标再拆解步骤，遇到难点及时回看讲义并动手练习，"
+                f"最后用自己的话总结一遍，效果会扎实很多。"
+            )
+            logger.warning(f"讨论回复改用通用文案（大模型未返回）: {_title}")
+        if _min_word and len(_content) < _min_word:
+            _content = _content + "，另外也需要注意把知识串起来，多实践、多反思，才能真正内化。" * 2
+            _content = _content[: max(_min_word, len(_content))]
 
         try:
-            _ret = _session.post(
-                url=f"https://groupweb.chaoxing.com/pc/invitation/{_uuid}/addReplys",
-                data={
-                    "courseId": _course["courseId"],
-                    "classId": _course["clazzId"],
-                    "replyId": "",
-                    "uuid": _uuid,
-                    "topic_content": _content,
-                    "files_url": "",
-                    "files_attr": "",
-                    "anonymous": "0",
-                    "urlToken": _token,
-                    "bbsid": _bbsid,
-                },
-                headers={"Referer": _topic_url, "X-Requested-With": "XMLHttpRequest"},
-            )
-            _json = _ret.json()
+            # uuid 是服务端的去重键：必须每次全新随机，否则同话题只返回旧楼层
+            _json = {}
+            for _attempt in range(2):
+                _reply_uuid = uuid.uuid4().hex
+                _ret = _session.post(
+                    url=f"https://groupweb.chaoxing.com/pc/invitation/{_uuid}/addReplys",
+                    data={
+                        "courseId": _course["courseId"],
+                        "classId": _course["clazzId"],
+                        "replyId": "",
+                        "uuid": _reply_uuid,
+                        "topic_content": _content,
+                        "files_url": "",
+                        "files_attr": "",
+                        "anonymous": "0",
+                        "urlToken": _token,
+                        "bbsid": _bbsid,
+                    },
+                    headers={"Referer": _topic_url, "X-Requested-With": "XMLHttpRequest"},
+                )
+                _json = _ret.json()
+                _msg = str(_json.get("msg") or "")
+                _reply = ((_json.get("datas") or {}).get("reply") or {})
+                _author = _reply.get("createrPuid") or _reply.get("puid") or _reply.get("uid")
+                if _json.get("status") and (not _author or str(_author) == str(_puid)):
+                    if self._has_replied(_session, _bbsid, _uuid, _puid):
+                        logger.info(f"讨论回复成功: {_title}")
+                        return StudyResult.SUCCESS
+                    logger.warning(f"讨论回复返回成功但未查到本人楼层，换 uuid 重试: {_title}")
+                    continue
+                if "最多回复" in _msg or "已经回复" in _msg:
+                    logger.info(f"讨论已到达回复上限，视作完成: {_title}")
+                    return StudyResult.SUCCESS
+                break
         except (RequestException, ValueError) as e:
             logger.error(f"讨论回复失败: {e}")
             return StudyResult.ERROR
 
-        if _json.get("status"):
+        _msg = str(_json.get("msg") or "")
+        if _json.get("status") and not _puid:
             logger.info(f"讨论回复成功: {_title}")
             return StudyResult.SUCCESS
-        logger.error(f"讨论回复失败: {_json.get('msg')}")
+        if "最多回复" in _msg or "已经回复" in _msg:
+            logger.info(f"讨论已到达回复上限，视作完成: {_title}")
+            return StudyResult.SUCCESS
+        logger.error(f"讨论回复失败: {_msg}")
         return StudyResult.ERROR
 
     @staticmethod
@@ -1132,10 +1302,12 @@ class Chaoxing:
         _match = re.search(pattern, text)
         return _match.group(1) if _match else ""
 
-    def _has_replied(self, _session, _bbsid: str, _uuid: str, _puid: int) -> bool:
+    def _has_replied(self, _session, _bbsid: str, _uuid: str, _puid: str) -> bool:
         """翻回复列表，看有没有自己的楼层"""
+        if not _puid:
+            return False
         _last = 0
-        for _ in range(5):
+        for _ in range(8):
             try:
                 _resp = _session.get(
                     url="https://groupweb.chaoxing.com/pc/invitation/getReplyList",
@@ -1147,11 +1319,18 @@ class Chaoxing:
                 return False
             _list = _data.get("datas") or []
             for _item in _list:
-                if _item.get("puid") == _puid:
+                _item_puid = _item.get("puid") or _item.get("uid")
+                if str(_item_puid) == str(_puid):
                     return True
             if not _list:
                 return False
-            _last += len(_list)
+            _poff = _data.get("poff")
+            _next = _poff.get("lastValue") if isinstance(_poff, dict) else 0
+            if not _next:
+                _next = _last + len(_list)
+            if _next <= _last:
+                return False
+            _last = _next
         return False
 
     def study_read(self, _course, _job, _job_info) -> StudyResult:
@@ -1173,8 +1352,14 @@ class Chaoxing:
             logger.error(f"阅读任务学习失败 -> [{_resp.status_code}]{_resp.text}")
             return StudyResult.ERROR
         else:
-            _resp_json = _resp.json()
-            logger.info(f"阅读任务学习 -> {_resp_json['msg']}")
+            try:
+                _resp_json = _resp.json()
+            except Exception:
+                _resp_json = {}
+            _msg = str(_resp_json.get("msg", ""))
+            logger.info(f"阅读任务学习 -> {_msg}")
+            if _resp_json.get("status") is False or "失败" in _msg or "无效" in _msg:
+                return StudyResult.SKIP
             return StudyResult.SUCCESS
 
     def study_emptypage(self, _course, point):

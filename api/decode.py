@@ -174,7 +174,14 @@ def decode_course_card(html_text: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
     # 提取mArg参数
     temp = re.findall(r"mArg=\{(.*?)\};", html_text.replace(" ", ""))
     if not temp:
-        return [], {}
+        # 部分章节的 cards 页面 mArg 为空（模板未注入 attachments），把页面里的
+        # 图片当作视觉证据带回去，避免整章被判「任务点解析为 0」
+        _imgs = _collect_inline_images(html_text)
+        return [], {
+            "needVisual": True,
+            "images": _imgs,
+            "reason": "mArg 缺失(页面模板未注入 attachments)",
+        }
 
     # 解析JSON数据
     cards_data = json.loads("{" + temp[0] + "}")
@@ -187,7 +194,9 @@ def decode_course_card(html_text: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
 
     # 处理所有附件任务
     cards = cards_data.get("attachments", [])
-    job_list = _process_attachment_cards(cards)
+    job_list, passed_jobs = _process_attachment_cards(cards)
+    if passed_jobs:
+        job_info["passed_jobs"] = passed_jobs
 
     # 讨论模块有两种形态: attachments 里的 insertbbs, 或页面里的 iframe
     _seen = {j.get("jobid") for j in job_list if j.get("jobid")}
@@ -195,6 +204,10 @@ def decode_course_card(html_text: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
         if _job.get("jobid") not in _seen:
             _seen.add(_job.get("jobid"))
             job_list.append(_job)
+
+    # 页面有 mArg 但没有任何附件: 平台侧还没挂任务内容, 不是解析失败
+    if not job_list and not passed_jobs and not cards:
+        job_info["emptyCard"] = True
 
     return job_list, job_info
 
@@ -210,9 +223,85 @@ _MODULE_TYPE_MAP = {
     "insertdoc": "document",
     "document": "document",
     "inserttest": "test",
-    "insertimage": "",
-    "image": "",
+    "insertimage": "image",
+    "image": "image",
 }
+
+# 图标/占位图过滤
+_IMG_SKIP = ("nullImg", "/icon", "icon_", "logo", "default", "avatar", "loading", "/skin/")
+
+
+def _normalize_img_url(url: str) -> str:
+    url = (url or "").strip()
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("/"):
+        return "https://mooc1.chaoxing.com" + url
+    if url.startswith("http"):
+        return url
+    return ""
+
+
+def _collect_card_images(card: Dict[str, Any]) -> List[str]:
+    """从 property 里多路取图，去重并过滤图标"""
+    _prop = card.get("property") or {}
+    _cands = []
+    for _key in ("imageUrl", "image", "url", "att_image", "attImage", "picUrl"):
+        if isinstance(_prop.get(_key), str):
+            _cands.append(_prop[_key])
+    _oid = _prop.get("objectid") or card.get("objectId")
+    if _oid:
+        _cands.append(f"https://p.ananas.chaoxing.com/star3/origin/{_oid}.png")
+    _out, _seen = [], set()
+    for _u in map(_normalize_img_url, _cands):
+        if _u and _u not in _seen and not any(_s in _u for _s in _IMG_SKIP):
+            _seen.add(_u)
+            _out.append(_u)
+    return _out
+
+
+def _collect_inline_images(html_text: str, limit: int = 5) -> List[str]:
+    """cards 页面里 <img> 的兜底采集（mArg 缺失时提供视觉证据）"""
+    _out, _seen = [], set()
+    for _m in re.finditer(r'<img[^>]+(?:data-src|src)="([^"]+)"', html_text):
+        _u = _normalize_img_url(_m.group(1))
+        if _u and _u not in _seen and not any(_s in _u for _s in _IMG_SKIP):
+            _seen.add(_u)
+            _out.append(_u)
+    return _out[:limit]
+
+
+def _process_test_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """章节内测试（inserttest）：结构未完全确认，先完整带出证据字段"""
+    _prop = card.get("property") or {}
+    return {
+        "type": "test",
+        "jobid": str(card.get("jobid") or _prop.get("jobid") or ""),
+        "name": _prop.get("title") or _prop.get("name", "章节内测试"),
+        "mid": card.get("mid", ""),
+        "enc": card.get("enc", ""),
+        "otherinfo": card.get("otherInfo", ""),
+        "property": _prop,
+        "images": _collect_card_images(card),
+    }
+
+
+def _process_image_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """插图（insertimage）：多数不是任务点，只有 job/isJob 为真才参与完成判定"""
+    _prop = card.get("property") or {}
+    _is_job = bool(card.get("job") or _prop.get("isJob"))
+    _imgs = _collect_card_images(card)
+    if not _imgs and not _is_job:
+        return None
+    return {
+        "type": "image",
+        "jobid": str(card.get("jobid") or _prop.get("jobid") or ""),
+        "name": _prop.get("title") or _prop.get("name", "插图"),
+        "images": _imgs,
+        "is_job": _is_job,
+        "otherinfo": card.get("otherInfo", ""),
+        "property": _prop,
+    }
 
 
 def _card_type(card: Dict[str, Any]) -> str:
@@ -304,7 +393,7 @@ def _extract_job_info(cards_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _process_attachment_cards(cards: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
     处理所有附件任务卡片，强化直播任务识别逻辑
     
@@ -312,13 +401,18 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any
         cards: 附件任务卡片列表
         
     Returns:
-        处理后的任务列表
+        (待完成任务列表, 已通过任务列表)
     """
     job_list = []
-    
+    passed_jobs = []
+
     for index, card in enumerate(cards):
-        # 跳过已通过的任务
+        # 已通过的任务不进待办列表，但保留下来：部分章节任务点全通过后平台仍未记为完成，
+        # 需要再补报一次才能解锁后续章节
         if card.get("isPassed", False):
+            _passed = _process_passed_card(card)
+            if _passed:
+                passed_jobs.append(_passed)
             continue
 
         # 阅读任务没有 job 字段, 先单独识别
@@ -374,14 +468,44 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> List[Dict[str, Any
             if bbs_job:
                 job_list.append(bbs_job)
         elif card_type == "test":
-            logger.warning(f"章节内测试任务暂不支持，已跳过: {property_data.get('title', '')}")
+            _test_job = _process_test_task(card)
+            if _test_job:
+                job_list.append(_test_job)
+            else:
+                logger.warning(f"章节内测试解析失败: {property_data.get('title', '')}")
+        elif card_type == "image":
+            _image_job = _process_image_task(card)
+            if _image_job:
+                job_list.append(_image_job)
         elif not card_type:
-            # 插图等内联模块，不是任务点
-            logger.trace("非任务点模块，跳过")
+            logger.debug(
+                f"非任务点模块已保留为视觉证据: {property_data.get('module', '') or property_data.get('title', '')}"
+            )
         else:
             logger.warning(f"未知任务类型，已跳过: {card_type}")
 
-    return job_list
+    return job_list, passed_jobs
+
+
+def _process_passed_card(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """已通过的任务点: 只保留可补报的字段, 供章节未完成时重新上报"""
+    try:
+        _card = dict(card)
+        if _card.get("otherInfo"):
+            _card["otherInfo"] = str(_card["otherInfo"]).split("&")[0]
+        _type = _card_type(_card)
+        if _type == "video":
+            return _process_video_task(_card)
+        if _type == "document":
+            return _process_document_task(_card)
+        if _type == "bbs":
+            return _process_bbs_attachment(_card)
+        if _type == "workid":
+            return _process_work_task(_card)
+        return None
+    except Exception as _e:  # noqa: BLE001
+        logger.debug(f"已通过任务解析失败: {_e}")
+        return None
 
 
 def _process_live_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -447,11 +571,17 @@ def _process_video_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _jobid_of(card: Dict[str, Any]) -> str:
+    """jobid 有的在顶层，有的只在 property.jobid / property._jobid 里"""
+    _prop = card.get("property") or {}
+    return str(card.get("jobid") or _prop.get("jobid") or _prop.get("_jobid") or "")
+
+
 def _process_document_task(card: Dict[str, Any]) -> Dict[str, Any]:
     """处理文档类型任务"""
     return {
         "type": "document",
-        "jobid": card.get("jobid", ""),
+        "jobid": _jobid_of(card),
         "otherinfo": card.get("otherInfo", ""),
         "jtoken": card.get("jtoken", ""),
         "mid": card.get("mid", ""),
@@ -465,7 +595,7 @@ def _process_work_task(card: Dict[str, Any]) -> Dict[str, Any]:
     """处理作业类型任务"""
     return {
         "type": "workid",
-        "jobid": card.get("jobid", ""),
+        "jobid": _jobid_of(card),
         "otherinfo": card.get("otherInfo", ""),
         "mid": card.get("mid", ""),
         "enc": card.get("enc", ""),

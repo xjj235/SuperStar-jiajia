@@ -183,8 +183,7 @@ class Tiku:
     def init_tiku(self):
         # 仅用于题库初始化, 应该在题库载入后作初始化调用, 随后才可以使用题库
         # 尝试根据配置文件设置提交模式
-        if not self._conf:
-            self.config_set(self._get_conf())
+        self.config_set(self._get_conf())
         if not self.DISABLE:
             # 设置提交模式（缺项用默认值，避免配置不全直接崩）
             self.SUBMIT = str(self._conf.get('submit', 'false')).lower() in ('1', 'true', 'yes', 'on')

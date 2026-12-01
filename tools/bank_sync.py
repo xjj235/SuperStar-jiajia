@@ -112,7 +112,42 @@ def merge(local_path: str, other_path: str) -> dict:
     return {"added": added, "updated": updated}
 
 
+def _count(path: str) -> int:
+    if not os.path.exists(path):
+        return 0
+    try:
+        conn = sqlite3.connect(path)
+        n = conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0]
+        conn.close()
+        return int(n)
+    except sqlite3.Error:
+        return 0
+
+
+def writeback(seed_path: str) -> int:
+    """把本地题库并回种子；只增不减，避免用空库覆盖种子"""
+    seed_path = os.path.abspath(seed_path)
+    if not os.path.exists(LOCAL):
+        print(f"本地题库不存在，跳过回写: {LOCAL}")
+        return 0
+    if _count(LOCAL) <= _count(seed_path):
+        print(f"本地题库没有更多题目，跳过回写（本地 {_count(LOCAL)} / 种子 {_count(seed_path)}）")
+        return 0
+    if not os.path.exists(seed_path):
+        os.makedirs(os.path.dirname(seed_path) or ".", exist_ok=True)
+        conn = sqlite3.connect(seed_path)
+        conn.executescript(SCHEMA)
+        conn.commit()
+        conn.close()
+    res = merge(seed_path, LOCAL)
+    print(f"回写完成：新增 {res['added']} 条答案，更新 {res['updated']} 条")
+    return res["added"]
+
+
 def main():
+    if len(sys.argv) >= 3 and sys.argv[1] == "--writeback":
+        writeback(sys.argv[2])
+        return
     if len(sys.argv) < 2:
         print(__doc__)
         conn = sqlite3.connect(LOCAL)
