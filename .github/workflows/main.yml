@@ -60,7 +60,7 @@ jobs:
           TIKU_SUBMIT: "true"
         run: |
           # 不传 -l 时默认学习全部未结束课程；只刷指定课程时加：-l "课程ID1,课程ID2"
-          python main.py -u "18583871403" -p "LYh9118926#"
+          python main.py -u "13281767841" -p "lwj042019@"
 
       - name: 上传题库产物
         if: always()
