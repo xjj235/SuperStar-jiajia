@@ -72,6 +72,16 @@ def main():
     check("答对按我的答案", learned.get(question_key("太阳从西边升起。", "judgement")) == "false")
 
     print()
+    print("[5] 投票/问卷")
+    from api.base import Chaoxing
+    marg = Chaoxing._parse_marg(
+        'mArg = "";\ntry{\n  mArg = {"attachments":[{"jtoken":"abc","property":{"mid":"m1"}}],'
+        '"defaults":{"knowledgeid":"123"}};\n}catch(e){}'
+    )
+    check("mArg 解析", (marg.get("defaults") or {}).get("knowledgeid") == "123")
+    check("mArg 附件 jtoken", (marg.get("attachments") or [{}])[0].get("jtoken") == "abc")
+
+    print()
     print("FAILED:", FAILED if FAILED else "none")
     return 1 if FAILED else 0
 

@@ -298,10 +298,10 @@ def process_job(chaoxing: Chaoxing, course: dict, job: dict, job_info: dict, spe
         except Exception as _e:  # noqa: BLE001
             logger.debug(f"视觉判断失败: {_e}")
         return StudyResult.SKIP
-    # 投票任务（需人工投，脚本无法完成）
+    # 投票/问卷任务
     elif job["type"] == "vote":
-        logger.warning(f"投票任务需人工完成，跳过: 任务章节: {course['title']} 标题: {job.get('name', '')}")
-        return StudyResult.SKIP
+        logger.trace(f"识别到投票任务, 任务章节: {course['title']}")
+        return chaoxing.study_vote(course, job, job_info)
     # 直播任务
     elif job["type"] == "live":
         logger.trace(f"识别到直播任务, 任务章节: {course['title']} 任务ID: {job['jobid']}")

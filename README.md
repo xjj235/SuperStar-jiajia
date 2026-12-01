@@ -2,7 +2,7 @@
 
 超星学习通 / 尔雅 / 泛雅 自动刷课脚本，在原版基础上接入 **DeepSeek** 答题，并带一个**会自我迭代的题库**。
 
-- 视频 / 音频 / 文档 / 阅读 / 空页面 / 章节测验 / 直播 任务点
+- 视频 / 音频 / 文档 / 阅读 / 空页面 / 章节测验 / 讨论 / 投票问卷 / 直播 任务点
 - 答题走 DeepSeek（文字 + 图片 OCR），可多题库顺序回退
 - 答过的题进本地题库（SQLite），下次同题直接命中
 - 提交后回读页面抓「正确答案」，自动纠正题库里错的答案
@@ -118,6 +118,7 @@ python selftest.py
 1. **上一章节的章节测验没提交**（保存≠提交）——workflow 已固定 `TIKU_SUBMIT: "true"`
 2. **章节里有任务点没被识别**——视频/讨论卡的 `jobid` 有时只写在 `property._jobid` 里，漏了就会整章永远算不完
 3. **讨论任务点没回复**——现在会自动进话题页回复一条（内容由 DeepSeek 生成），回复过的不重复发
+4. **投票/问卷任务点没做**——现在会自动拉取问卷、按第一项作答并调 `job/vote` 登记完成（匿名问卷，不影响判定）
 4. 章节真的过期关闭
 
 处理方式：
@@ -135,12 +136,12 @@ python selftest.py
 
 ```
 main.py              入口：配置 → 登录 → 课程 → 章节 → 任务点
-api/base.py          Chaoxing 核心（登录/课程/章节/视频/文档/测验/讨论）
+api/base.py          Chaoxing 核心（登录/课程/章节/视频/文档/测验/讨论/投票）
 api/answer.py        题库框架（provider 调度、查询、写回题库）
 api/tiku_deepseek.py DeepSeek 答题 + 讨论回复（四级兜底 + 图片 OCR）
 api/quiz.py          题干归一化 / 答案匹配（不盲猜）
 api/question_bank.py 自迭代题库（SQLite）
-api/decode.py        任务点解析（卡片/题目/选项/图片/讨论）
+api/decode.py        任务点解析（卡片/题目/选项/图片/讨论/投票）
 api/cxsecret_font.py 字体加密题解密
 tools/bank_sync.py   题库合并（云端 → 本地）
 seed/                题库种子（云端回写）

@@ -520,6 +520,11 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> tuple[List[Dict[st
             _image_job = _process_image_task(card)
             if _image_job:
                 job_list.append(_image_job)
+        elif card_type == "vote":
+            _vote_job = _process_unknown_task(card)
+            _vote_job["type"] = "vote"
+            job_list.append(_vote_job)
+            logger.debug(f"识别到投票/问卷任务: {_vote_job.get('name', '')}")
         elif card_type == "unknown":
             _unknown_job = _process_unknown_task(card)
             job_list.append(_unknown_job)

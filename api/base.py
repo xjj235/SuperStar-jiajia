@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 import functools
 import html as html_lib
+import json
 import random
 import re
 import threading
@@ -757,6 +758,160 @@ class Chaoxing:
         if _body.get("status") is False or str(_body.get("status")).lower() in ("false", "0"):
             logger.warning("插图任务点平台未登记完成: {} ({})", _job.get("name", ""), _body.get("msg"))
             return StudyResult.SKIP
+        return StudyResult.SUCCESS
+
+    @staticmethod
+    def _parse_marg(html_text: str) -> dict:
+        """从章节卡片页里抠出 mArg 这个 JS 对象"""
+        _m = re.search(r"mArg\s*=\s*(?=\{)", html_text)
+        if not _m:
+            return {}
+        _start = html_text.find("{", _m.end())
+        _depth = 0
+        for _i in range(_start, len(html_text)):
+            if html_text[_i] == "{":
+                _depth += 1
+            elif html_text[_i] == "}":
+                _depth -= 1
+                if _depth == 0:
+                    try:
+                        return json.loads(html_text[_start:_i + 1])
+                    except ValueError:
+                        return {}
+        return {}
+
+    def _vote_jtoken(self, _session, _course, _job_info, _prop) -> str:
+        """投票/问卷的 jtoken 只在 attachments 里，按 mid 匹配"""
+        _kid = str(_job_info.get("knowledgeid") or "")
+        if not _kid:
+            return ""
+        _params = {
+            "clazzid": str(_course["clazzId"]),
+            "courseid": str(_course["courseId"]),
+            "knowledgeid": _kid,
+            "ut": "s",
+            "cpi": str(_course["cpi"]),
+            "v": "2025-0424-1038-3",
+            "mooc2": "1",
+            "num": "0",
+        }
+        try:
+            _resp = _session.get("https://mooc1.chaoxing.com/mooc-ans/knowledge/cards", params=_params)
+            _marg = self._parse_marg(_resp.text)
+        except Exception as _e:  # noqa: BLE001
+            logger.debug(f"投票 jtoken 获取失败: {_e}")
+            return ""
+        _mid = str(_prop.get("mid") or "")
+        for _item in _marg.get("attachments") or []:
+            _p = _item.get("property") or {}
+            if _mid and str(_p.get("mid") or "") == _mid and _item.get("jtoken"):
+                return _item["jtoken"]
+        for _item in _marg.get("attachments") or []:
+            if _item.get("jtoken"):
+                return _item["jtoken"]
+        return ""
+
+    def study_vote(self, _course, _job, _job_info) -> StudyResult:
+        """投票/问卷任务点：自动作答后调 /mooc-ans/job/vote 登记完成"""
+        _prop = _job.get("property") or {}
+        _active_id = str(_prop.get("id") or "")
+        if not _active_id:
+            logger.warning(f"投票任务缺少 activeId，跳过: {_job.get('name', '')}")
+            return StudyResult.SKIP
+        _session = SessionManager.get_session()
+        _courseid, _clazzid = str(_course["courseId"]), str(_course["clazzId"])
+        _kid = str(_job_info.get("knowledgeid") or "")
+        _referer = (
+            f"https://mobilelearn.chaoxing.com/page/questionnaire/"
+            f"answerQuestionChapter?activeId={_active_id}"
+        )
+        logger.info(f"投票/问卷任务 -> {_job.get('name', '')} (activeId={_active_id})")
+        try:
+            _resp = _session.get(
+                "https://mobilelearn.chaoxing.com/v2/apis/quiz/quizDetail",
+                params={"activeId": _active_id, "moreClassAttendEnc": ""},
+                headers={"Referer": _referer},
+            )
+            _detail = _resp.json()
+        except Exception as _e:  # noqa: BLE001
+            logger.warning(f"投票详情获取失败: {_e}")
+            return StudyResult.SKIP
+        if str(_detail.get("result")) != "1":
+            logger.warning(f"投票详情获取失败: {_detail.get('msg') or _detail.get('errorMsg')}")
+            return StudyResult.SKIP
+        _data = _detail.get("data") or {}
+        _questions = _data.get("questionlist") or []
+        _pairs = [
+            ("preventsubmit", "0"),
+            ("courseId", _courseid),
+            ("classId", _clazzid),
+            ("activeId", _active_id),
+        ]
+        _pairs += [("questionId", str(_q.get("id") or "")) for _q in _questions]
+        _answered = 0
+        for _q in _questions:
+            try:
+                _type = int(_q.get("type") or 0)
+            except (TypeError, ValueError):
+                _type = 0
+            if _type not in (0, 1):
+                continue
+            try:
+                _opts = json.loads(_q.get("options") or "[]")
+            except ValueError:
+                _opts = []
+            _names = [
+                str(_o.get("name")) for _o in _opts
+                if isinstance(_o, dict) and _o.get("name") not in (None, "")
+            ]
+            if not _names:
+                continue
+            _pairs.append(("answer" + str(_q.get("id") or ""), _names[0]))
+            _answered += 1
+        if not _answered:
+            logger.warning(f"投票题目无法解析出选项，跳过: {_job.get('name', '')}")
+            return StudyResult.SKIP
+        try:
+            _post = _session.post(
+                "https://mobilelearn.chaoxing.com/v2/apis/studentQuestion/doQuestion",
+                data=_pairs,
+                headers={"Referer": _referer},
+            )
+            _ret = _post.json()
+        except Exception as _e:  # noqa: BLE001
+            logger.warning(f"投票提交失败: {_e}")
+            return StudyResult.SKIP
+        if str(_ret.get("result")) != "1":
+            _msg = str(_ret.get("msg") or _ret.get("errorMsg") or "")
+            if "已" not in _msg:
+                logger.warning(f"投票提交失败: {_msg}")
+                return StudyResult.SKIP
+        if not _kid:
+            _kid = re.findall(r"nodeId_(.*?)-", _job.get("otherinfo", ""))
+            _kid = _kid[0] if _kid else ""
+        _jtoken = self._vote_jtoken(_session, _course, _job_info, _prop)
+        try:
+            _fin = _session.get(
+                "https://mooc1.chaoxing.com/mooc-ans/job/vote",
+                params={
+                    "jobid": _job.get("jobid", ""),
+                    "knowledgeid": _kid,
+                    "courseid": _courseid,
+                    "clazzid": _clazzid,
+                    "jtoken": _jtoken,
+                    "checkMicroTopic": "true",
+                    "microTopicId": "",
+                },
+                headers={"Referer": "https://mooc1.chaoxing.com/ananas/modules/zt/vote/index-pc-new.html"},
+            )
+            _fin_json = _fin.json()
+        except Exception as _e:  # noqa: BLE001
+            logger.warning(f"投票完成登记失败: {_e}")
+            return StudyResult.SKIP
+        if not _fin_json.get("status"):
+            logger.warning(f"投票完成登记失败: {_fin_json.get('msg')}")
+            return StudyResult.SKIP
+        logger.info(f"投票/问卷已完成: {_job.get('name', '')}（作答 {_answered} 题）")
         return StudyResult.SUCCESS
 
     def vision_probe_point(self, _course, _point, images=None, kind: str = "task_point") -> dict:
