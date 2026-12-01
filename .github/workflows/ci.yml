@@ -1,0 +1,44 @@
+name: 自检
+
+# 代码/工具改动后的快速门禁（不刷课、不碰账号、1 分钟内出结果）
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'api/**'
+      - 'tools/**'
+      - 'main.py'
+      - 'selftest.py'
+      - 'requirements.txt'
+      - 'config_template.ini'
+      - '.github/workflows/ci.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 拷贝代码
+        uses: actions/checkout@v7
+
+      - name: 设置python环境
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+
+      - name: 安装依赖包
+        run: pip install -q -r ./requirements.txt
+
+      - name: 语法检查
+        run: python -m compileall -q api main.py selftest.py tools
+
+      - name: 答题逻辑自检
+        run: python selftest.py
+
+      - name: 题库工具自检
+        run: python tools/selftest_tools.py
