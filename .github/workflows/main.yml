@@ -19,7 +19,7 @@ concurrency:
 jobs:
   Start:
     runs-on: ubuntu-latest
-    timeout-minutes: 330
+    timeout-minutes: 350
     steps:
       - name: 拷贝代码
         uses: actions/checkout@v7
@@ -62,8 +62,19 @@ jobs:
           # 让日志实时刷出来，否则长时间运行看不到进度
           PYTHONUNBUFFERED: "1"
         run: |
-          # 不传 -l 时默认学习全部未结束课程；只刷指定课程时加：-l "课程ID1,课程ID2"
-          python main.py -u "15982530609" -p "Cj051219@"
+          # 不传 -l 时默认学习全部未结束课程；只刷指定课程时把下面的命令改成：python main.py -u ... -p ... -l "课程ID1,课程ID2"
+          set +e
+          # 320 分钟硬预算：到点先发 SIGINT 让程序收尾，避免被 job 超时直接掐断，
+          # 这样后面的「回写题库种子」一定还有机会执行，答案不会丢。
+          timeout --signal=INT --kill-after=90 19200 python main.py -u "15982530609" -p "Cj051219@"
+          STATUS=$?
+          if [ "$STATUS" -eq 124 ] || [ "$STATUS" -eq 130 ]; then
+            echo "::warning::达到时间预算，已优雅停止（本次答案随后回写种子）"
+            STATUS=0
+          fi
+          # 不管正常结束、出错还是被中断，先把学到的答案写回种子
+          bash tools/seed_sync.sh seed/question_bank.sqlite3
+          exit $STATUS
 
       - name: 上传题库产物
         if: always()
@@ -78,35 +89,4 @@ jobs:
 
       - name: 回写题库种子
         if: always()
-        run: |
-          set +e
-          if [ ! -f question_bank.sqlite3 ]; then
-            echo "没有题库文件，跳过"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          for i in 1 2 3; do
-            # 每次都基于远端最新种子合并，避免覆盖别人的新答案
-            git fetch origin main || true
-            git reset --mixed origin/main >/dev/null 2>&1 || true
-            git checkout -- seed/question_bank.sqlite3 2>/dev/null || true
-            if ! python tools/bank_sync.py --writeback seed/question_bank.sqlite3; then
-              echo "回写脚本出错，种子保持远端版本"
-              exit 0
-            fi
-            git add seed/question_bank.sqlite3
-            if git diff --cached --quiet; then
-              echo "题库没有新内容，跳过提交"
-              exit 0
-            fi
-            git commit --allow-empty-message -m ""
-            if git push origin HEAD:main; then
-              echo "回写成功"
-              exit 0
-            fi
-            echo "推送被并发提交顶掉，重试 ($i/3)"
-            sleep 5
-          done
-          echo "::warning::题库回写失败（并发冲突），答案已保存在 artifact question-bank 中，可用 tools/recover_banks.py 补回"
-          exit 0
+        run: bash tools/seed_sync.sh seed/question_bank.sqlite3
