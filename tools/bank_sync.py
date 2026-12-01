@@ -54,6 +54,10 @@ def merge(local_path: str, other_path: str) -> dict:
     if "answers" not in src_tables:
         conn.close()
         raise SystemExit("对方库里没有 answers 表，不是题库文件")
+    # 老版本产物可能缺表，缺了就当空的，别整段崩
+    has_questions = "questions" in src_tables
+    has_submissions = "submissions" in src_tables
+    has_history = "history" in src_tables
 
     added = updated = 0
     src_answers = [dict(r) for r in conn.execute("SELECT * FROM src.answers")]
@@ -87,30 +91,33 @@ def merge(local_path: str, other_path: str) -> dict:
         elif (ok, fail, verified) != (old.get("ok") or 0, old.get("fail") or 0, old.get("verified") or 0):
             conn.execute("UPDATE answers SET ok=?, fail=?, verified=? WHERE qkey=?", (ok, fail, verified, row["qkey"]))
 
-    conn.execute("""
-        INSERT INTO questions(qkey,title,qtype,options,first_seen,last_seen,hits)
-        SELECT qkey,title,qtype,options,first_seen,last_seen,COALESCE(hits,0) FROM src.questions
-        WHERE qkey NOT IN (SELECT qkey FROM questions)
-    """)
-    conn.execute("""
-        UPDATE questions SET
-            hits = MAX(COALESCE(hits,0), COALESCE((SELECT hits FROM src.questions s WHERE s.qkey=questions.qkey), 0)),
-            last_seen = MAX(COALESCE(last_seen,0), COALESCE((SELECT last_seen FROM src.questions s WHERE s.qkey=questions.qkey),0))
-        WHERE qkey IN (SELECT qkey FROM src.questions)
-          AND (COALESCE(hits,0) < COALESCE((SELECT hits FROM src.questions s WHERE s.qkey=questions.qkey), 0)
-               OR COALESCE(last_seen,0) < COALESCE((SELECT last_seen FROM src.questions s WHERE s.qkey=questions.qkey),0))
-    """)
-    conn.execute("""
-        INSERT INTO submissions(batch,qkey,answer,status,created_at)
-        SELECT batch,qkey,answer,status,created_at FROM src.submissions s
-        WHERE NOT EXISTS (SELECT 1 FROM submissions d WHERE d.batch=s.batch AND d.qkey=s.qkey)
-    """)
-    conn.execute("""
-        INSERT INTO history(qkey,old_answer,new_answer,source,ts)
-        SELECT qkey,old_answer,new_answer,source,ts FROM src.history s
-        WHERE NOT EXISTS (SELECT 1 FROM history d
-                          WHERE d.qkey=s.qkey AND COALESCE(d.new_answer,'')=COALESCE(s.new_answer,'') AND d.ts=s.ts)
-    """)
+    if has_questions:
+        conn.execute("""
+            INSERT INTO questions(qkey,title,qtype,options,first_seen,last_seen,hits)
+            SELECT qkey,title,qtype,options,first_seen,last_seen,COALESCE(hits,0) FROM src.questions
+            WHERE qkey NOT IN (SELECT qkey FROM questions)
+        """)
+        conn.execute("""
+            UPDATE questions SET
+                hits = MAX(COALESCE(hits,0), COALESCE((SELECT hits FROM src.questions s WHERE s.qkey=questions.qkey), 0)),
+                last_seen = MAX(COALESCE(last_seen,0), COALESCE((SELECT last_seen FROM src.questions s WHERE s.qkey=questions.qkey),0))
+            WHERE qkey IN (SELECT qkey FROM src.questions)
+              AND (COALESCE(hits,0) < COALESCE((SELECT hits FROM src.questions s WHERE s.qkey=questions.qkey), 0)
+                   OR COALESCE(last_seen,0) < COALESCE((SELECT last_seen FROM src.questions s WHERE s.qkey=questions.qkey),0))
+        """)
+    if has_submissions:
+        conn.execute("""
+            INSERT INTO submissions(batch,qkey,answer,status,created_at)
+            SELECT batch,qkey,answer,status,created_at FROM src.submissions s
+            WHERE NOT EXISTS (SELECT 1 FROM submissions d WHERE d.batch=s.batch AND d.qkey=s.qkey)
+        """)
+    if has_history:
+        conn.execute("""
+            INSERT INTO history(qkey,old_answer,new_answer,source,ts)
+            SELECT qkey,old_answer,new_answer,source,ts FROM src.history s
+            WHERE NOT EXISTS (SELECT 1 FROM history d
+                              WHERE d.qkey=s.qkey AND COALESCE(d.new_answer,'')=COALESCE(s.new_answer,'') AND d.ts=s.ts)
+        """)
     conn.commit()
     conn.execute("DETACH DATABASE src")
     conn.close()
