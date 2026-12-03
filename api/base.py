@@ -421,9 +421,16 @@ class Chaoxing:
             logger.info("章节只有资源没有任务点, 打开学习页登记完成: {}", point["title"])
             self.study_emptypage(course, point)
             job_list = []
-        elif int(point.get("jobCount") or 0) > 0 and len(job_list) != int(point["jobCount"]):
-            logger.warning("章节任务点数量与平台不一致: {} (平台={}, 解析={})",
-                           point["title"], point["jobCount"], len(job_list))
+        elif int(point.get("jobCount") or 0) > 0:
+            _expected = int(point["jobCount"])
+            if len(job_list) < _expected:
+                # 解析出的任务点比平台显示的少 → 可能漏识别，必须查
+                logger.warning("章节任务点可能漏识别: {} (平台={}, 解析={})",
+                               point["title"], _expected, len(job_list))
+            elif len(job_list) > _expected:
+                # 平台 jobCount 口径不同(常显示「未完成数」/按任务点组计)，多解析出的属正常
+                logger.debug("章节任务点数量多于平台 jobCount: {} (平台={}, 解析={})",
+                             point["title"], _expected, len(job_list))
 
         return job_list, job_info
 

@@ -197,9 +197,11 @@ def decode_course_card(html_text: str) -> Tuple[List[Dict[str, Any]], Dict[str, 
 
     # 处理所有附件任务
     cards = cards_data.get("attachments", [])
-    job_list, passed_jobs = _process_attachment_cards(cards)
+    job_list, passed_jobs, _card_images = _process_attachment_cards(cards)
     if passed_jobs:
         job_info["passed_jobs"] = passed_jobs
+    if _card_images:
+        job_info["images"] = list(dict.fromkeys((job_info.get("images") or []) + _card_images))
 
     # 平台真正登记为任务点(job/isJob 为真)的附件数量；
     # 为 0 说明这一章只是「纯资源」，完成靠打开学习页(studentstudyAjax)，不靠任何任务点上报
@@ -307,9 +309,11 @@ def _process_test_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def _process_image_task(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """插图（insertimage）：多数不是任务点，只有 job/isJob 为真才参与完成判定"""
     _prop = card.get("property") or {}
-    _is_job = bool(card.get("job") or _prop.get("isJob"))
+    _is_job = bool(card.get("job") or _prop.get("isJob") or _prop.get("_jobid"))
     _imgs = _collect_card_images(card)
-    if not _imgs and not _is_job:
+    if not _is_job:
+        # 课件里的普通插图不是任务点, 不参与完成判定(平台侧也没有完成接口)
+        logger.debug(f"非任务点插图，忽略: {_prop.get('title') or _prop.get('name') or ''}")
         return None
     return {
         "type": "image",
@@ -427,18 +431,21 @@ def _extract_job_info(cards_data: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def _process_attachment_cards(cards: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+def _process_attachment_cards(
+        cards: List[Dict[str, Any]]
+) -> tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
     """
     处理所有附件任务卡片，强化直播任务识别逻辑
-    
+
     Args:
         cards: 附件任务卡片列表
-        
+
     Returns:
-        (待完成任务列表, 已通过任务列表)
+        (待完成任务列表, 已通过任务列表, 插图列表)
     """
     job_list = []
     passed_jobs = []
+    images: List[str] = []
 
     for index, card in enumerate(cards):
         # 已通过的任务不进待办列表，但保留下来：部分章节任务点全通过后平台仍未记为完成，
@@ -517,9 +524,10 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> tuple[List[Dict[st
             else:
                 logger.warning(f"章节内测试解析失败: {property_data.get('title', '')}")
         elif card_type == "image":
-            _image_job = _process_image_task(card)
-            if _image_job:
-                job_list.append(_image_job)
+            # 插图不是任务点: 平台侧没有完成接口, jobCount 也不把它算进去。
+            # 只把图片收进 job_info 供视觉判断, 不生成任务(否则会误报「数量不一致」并多做无用动作)
+            images.extend(_collect_card_images(card))
+            logger.debug(f"插图(非任务点)，仅作为视觉素材: {property_data.get('title', '')}")
         elif card_type == "vote":
             _vote_job = _process_unknown_task(card)
             _vote_job["type"] = "vote"
@@ -545,7 +553,7 @@ def _process_attachment_cards(cards: List[Dict[str, Any]]) -> tuple[List[Dict[st
         if _j.get("jobid") or _j.get("type") in ("bbs", "test", "unknown", "image", "vote")
     ]
 
-    return job_list, passed_jobs
+    return job_list, passed_jobs, images
 
 
 def _process_passed_card(card: Dict[str, Any]) -> Optional[Dict[str, Any]]:
