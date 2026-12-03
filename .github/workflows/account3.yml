@@ -52,8 +52,8 @@ jobs:
 
       - name: 合并题库种子
         run: |
-          # 三个种子全部合并：任一账号学到的答案，全部账号都能用
-          for f in seed/question_bank.sqlite3 seed/question_bank_acc3.sqlite3 seed/question_bank_acc4.sqlite3; do
+          # 全部种子合并：任一账号学到的答案，全部账号都能用
+          for f in seed/question_bank*.sqlite3; do
             if [ -f "$f" ]; then
               python tools/bank_sync.py "$f" || echo "合并 $f 失败，继续（不影响刷课）"
             fi
