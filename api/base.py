@@ -17,7 +17,8 @@ import requests
 from loguru import logger
 from requests import RequestException
 from requests.adapters import HTTPAdapter
-from tqdm import tqdm
+
+from api.logger import progress_bar
 
 from api.answer import *
 from api.answer_check import cut
@@ -621,8 +622,8 @@ class Chaoxing:
 
         logger.info(f"开始任务: {_job['name']}, 总时长: {duration}s, 已进行: {play_time}s")
 
-        pbar = tqdm(total=duration, initial=play_time, desc=_job["name"],
-                    unit_scale=True, bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}')
+        # 终端用 tqdm 进度条; CI/重定向环境只按 10% 打一行日志(避免每秒钟一行空格和光标符)
+        pbar = progress_bar(duration, play_time, _job["name"])
 
         forbidden_retry = 0
         max_forbidden_retry = 2
@@ -630,6 +631,7 @@ class Chaoxing:
         passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration, duration,
                                                 _type, headers=headers, _isdrag=4)
         if passed:
+            pbar.close()
             logger.info("任务瞬间完成: {}", _job['name'])
             return StudyResult.SUCCESS
 
@@ -638,6 +640,7 @@ class Chaoxing:
         while not passed:
             if time.time() - _loop_start > _max_wall:
                 logger.error("视频任务超时未完成（已等待 {}s），中止: {}", int(time.time() - _loop_start), _job["name"])
+                pbar.close()
                 return StudyResult.ERROR
             # Sometimes the last request needs to be sent several times to complete the task
             if play_time - last_log_time >= wait_time or play_time == duration:
@@ -647,6 +650,7 @@ class Chaoxing:
 
                 if state == 403:
                     if forbidden_retry >= max_forbidden_retry:
+                        pbar.close()
                         logger.warning("403重试失败, 跳过当前任务")
                         return StudyResult.FORBIDDEN
                     forbidden_retry += 1
@@ -666,6 +670,7 @@ class Chaoxing:
                         continue
 
                 elif not passed and state != 200:
+                    pbar.close()
                     return StudyResult.ERROR
 
                 wait_time = int(random.uniform(30, 90))
@@ -682,6 +687,7 @@ class Chaoxing:
             pbar.refresh()
             time.sleep(gc.THRESHOLD)
 
+        pbar.close()
         logger.info("任务完成: {}", _job['name'])
         return StudyResult.SUCCESS
 

@@ -132,6 +132,12 @@ python selftest.py
 - 章节测验覆盖率不到 `cover_rate`（默认 90%）时只保存不提交；如果某个章节一直卡在这里，可临时调低 `TIKU_COVER_RATE`（如 0.5）
 - 想直接跳过用 `notopen_action = continue`；想手动确认用 `-a ask`
 
+## 日志
+
+- 终端里视频任务显示 tqdm 进度条；CI/重定向（非终端）环境改成每 10% 打一行，不会再每秒刷一行进度条。
+- 非终端环境自动关闭颜色，日志里不会出现 ANSI 转义符（`^[[32m` 之类）。
+- 可选环境变量：`CX_PROGRESS=0` 彻底关掉进度输出、`CX_NO_COLOR=1` 强制关颜色、`CX_LOG_FILE=acc3.log` 分开写不同账号的日志文件。
+
 ## 目录
 
 ```

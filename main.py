@@ -414,7 +414,6 @@ class JobProcessor:
 
 
     def worker_thread(self):
-        tqdm.set_lock(tqdm.get_lock())
         while True:
             task = self.task_queue.get()
             self.in_queue.discard(task.index)
