@@ -627,6 +627,8 @@ class Chaoxing:
 
         forbidden_retry = 0
         max_forbidden_retry = 2
+        # 只增不减: 平台按“最后上报的进度”记, 上报更小的值会把已完成的视频打回去
+        _max_reported = int(play_time)
 
         passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration, duration,
                                                 _type, headers=headers, _isdrag=4)
@@ -645,8 +647,10 @@ class Chaoxing:
             # Sometimes the last request needs to be sent several times to complete the task
             if play_time - last_log_time >= wait_time or play_time == duration:
 
+                _report_time = max(int(play_time), _max_reported)
+                _max_reported = _report_time
                 passed, state = self.video_progress_log(_session, _course, _job, _job_info, _dtoken, duration,
-                                                        int(play_time), _type, headers=headers)
+                                                        _report_time, _type, headers=headers)
 
                 if state == 403:
                     if forbidden_retry >= max_forbidden_retry:
@@ -997,6 +1001,19 @@ class Chaoxing:
         except OSError:
             pass
 
+    @staticmethod
+    def _answered_state(text: str) -> str:
+        """判断章节测验页面的作答状态: answered(已完成且有成绩) / pending(已交卷待批阅) / fresh(未作答)"""
+        if not text:
+            return "fresh"
+        if "function reediter(" in text or "function reediter (" in text:
+            return "answered"
+        if ("本次成绩" in text or "我的成绩" in text) and "重做" in text:
+            return "answered"
+        if "待批阅" in text or "已交卷" in text:
+            return "pending"
+        return "fresh"
+
     def study_work(self, _course, _job, _job_info) -> StudyResult:
         # FIXME: 这一块可以单独搞一个类出来了，方法里面又套方法，每一次调用都会创建新的方法，十分浪费
         if self.tiku.DISABLE or not self.tiku:
@@ -1233,6 +1250,16 @@ class Chaoxing:
             if "selectWorkQuestionYiPiYue" in _probe_url or "查看已批阅作业" in _probe_text:
                 logger.info(f"章节测验已提交(已批阅)，跳过作答: {_job.get('name', '')}")
                 return StudyResult.SUCCESS
+            # 已完成/已交卷的测验默认不再重做: 超星按“最后一次提交”记分，重做答低会把 100 分覆盖掉
+            _state = self._answered_state(_probe_text)
+            if _state == "answered":
+                if not getattr(self.tiku, "ALLOW_RETAKE", False):
+                    logger.info(f"章节测验已作答且有成绩，默认跳过以免覆盖已有成绩（allow_retake=true 可强制重做）: {_job.get('name', '')}")
+                    return StudyResult.SUCCESS
+                logger.warning(f"允许重做，将重新作答并覆盖原成绩: {_job.get('name', '')}")
+            elif _state == "pending":
+                logger.warning(f"章节测验已交卷待老师批阅，批阅前不计完成，跳过: {_job.get('name', '')}")
+                return StudyResult.SKIP
             # 已作答页面只给「重做」入口, 平台仍可能拒绝重做(次数用尽/已截止), 此时再提交必然失败
             if "function reediter(" in _probe_text or "function reediter (" in _probe_text:
                 _redo = re.search(

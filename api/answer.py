@@ -152,6 +152,7 @@ class Tiku:
     BANK_MIN_CONFIDENCE = 0.5
     BANK_LEARN_AFTER_SUBMIT = True
     GUESS_WHEN_UNRESOLVED = True   # 完全没匹配到答案时才随机；匹配到但不符则留空
+    ALLOW_RETAKE = False           # 是否允许重做已作答的章节测验（默认禁止，避免覆盖已有成绩）
 
     def __init__(self) -> None:
         self._name = None
@@ -196,6 +197,8 @@ class Tiku:
             self.false_list = (self._conf.get('false_list') or '错误,错,×,否,不对,不正确').split(',')
             self.GUESS_WHEN_UNRESOLVED = str(
                 self._conf.get('guess_when_unresolved', 'true')).lower() in ("1", "true", "yes", "on")
+            self.ALLOW_RETAKE = str(
+                self._conf.get('allow_retake', 'false')).lower() in ("1", "true", "yes", "on")
             # 自迭代题库
             self._init_bank()
             # 调用自定义题库初始化
