@@ -74,7 +74,7 @@ jobs:
           set +e
           # 320 分钟硬预算：到点先发 SIGINT 让程序收尾，避免被 job 超时直接掐断，
           # 这样后面的「回写题库种子」一定还有机会执行，答案不会丢。
-          timeout --signal=INT --kill-after=90 19200 python main.py -u "18099519855" -p "ld20030806"
+          timeout --signal=INT --kill-after=90 19200 python main.py -u "17398151073" -p "513432.."
           STATUS=$?
           if [ "$STATUS" -eq 124 ] || [ "$STATUS" -eq 130 ] || [ "$STATUS" -eq 137 ]; then
             echo "::warning::达到时间预算，已优雅停止（本次答案随后回写种子）"
