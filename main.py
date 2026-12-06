@@ -571,6 +571,14 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
     job_info = None
     jobs, job_info = chaoxing.get_job_list(course, point)
 
+    # 文档类任务点只能靠打开学习页登记(平台的上报接口对这类任务返回「无效的请求参数」),
+    # 先打开页面把它登记掉, 再把文档任务从待办里剔除, 避免整章被误判为「无法上报」
+    _doc_jobs = [j for j in jobs if j.get("type") == "document"]
+    if _doc_jobs:
+        chaoxing.study_emptypage(course, point)
+        jobs = [j for j in jobs if j.get("type") != "document"]
+        logger.debug(f"文档任务点已改为打开学习页登记: {point['title']}（{len(_doc_jobs)} 个）")
+
     # 发现未开放章节, 根据配置处理
     if job_info.get("notOpen", False):
         # 课程列表说该章节可进入(need_unlock 为假)但卡片页说未开放: 先确认平台是否已判完成
@@ -723,7 +731,8 @@ def filter_courses(all_course, course_list):
     # 课程列表可能重复(主列表 + 文件夹列表), 按 courseId 去重; 只要有未结束的条目就保留它
     _active_map, _ended_map = {}, {}
     for _c in all_course:
-        _cid = _c["courseId"]
+        # 同一门课可能因重修/多教学班出现多次(courseId 相同, clazzId 不同), 必须都学
+        _cid = (_c["courseId"], str(_c.get("clazzId") or ""))
         if _c.get("isEnded"):
             _ended_map.setdefault(_cid, _c)
         else:
