@@ -1,0 +1,97 @@
+name: 刷课-账号11
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    # 只改本文件才会触发，改哪个跑哪个；不排队，push 即跑
+    paths:
+      - '.github/workflows/account11.yml'
+
+permissions:
+  contents: write
+
+# 同一工作流只保留最新一次运行：新触发直接取代旧的，不排队；三个工作流分组不同、互不影响
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  Start:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: 拷贝代码
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: 设置python环境
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+          cache: pip
+
+      - name: 安装依赖包
+        run: pip install -q -r ./requirements.txt
+
+      - name: 语法与自检
+        run: |
+          # 秒级门禁：语法错误/自检失败就不必再跑几小时
+          python -m compileall -q api main.py selftest.py
+          python selftest.py
+
+      - name: 恢复题库缓存
+        uses: actions/cache@v6
+        with:
+          path: |
+            question_bank.sqlite3
+            question_bank.sqlite3-wal
+          key: question-bank-acc11-${{ github.run_id }}
+          restore-keys: question-bank-acc11-
+
+      - name: 合并题库种子
+        run: |
+          # 全部种子合并：任一账号学到的答案，全部账号都能用
+          for f in seed/question_bank*.sqlite3; do
+            if [ -f "$f" ]; then
+              python tools/bank_sync.py "$f" || echo "合并 $f 失败，继续（不影响刷课）"
+            fi
+          done
+
+      - name: Run main.py
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          TIKU_PROVIDER: "TikuDeepSeek"
+          TIKU_SUBMIT: "true"
+          # 让日志实时刷出来，否则长时间运行看不到进度
+          PYTHONUNBUFFERED: "1"
+        run: |
+          # 不传 -l 时默认学习全部未结束课程；只刷指定课程时把下面的命令改成：python main.py -u ... -p ... -l "课程ID1,课程ID2"
+          set +e
+          # 320 分钟硬预算：到点先发 SIGINT 让程序收尾，避免被 job 超时直接掐断，
+          # 这样后面的「回写题库种子」一定还有机会执行，答案不会丢。
+          timeout --signal=INT --kill-after=90 19200 python main.py -u "18099519855" -p "ld20030806"
+          STATUS=$?
+          if [ "$STATUS" -eq 124 ] || [ "$STATUS" -eq 130 ] || [ "$STATUS" -eq 137 ]; then
+            echo "::warning::达到时间预算，已优雅停止（本次答案随后回写种子）"
+            STATUS=0
+          fi
+          # 不管正常结束、出错还是被中断，先把学到的答案写回种子
+          bash tools/seed_sync.sh seed/question_bank_acc11.sqlite3
+          exit $STATUS
+
+      - name: 上传题库产物
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: question-bank-acc11
+          path: |
+            question_bank.sqlite3
+            question_bank.sqlite3-wal
+          if-no-files-found: ignore
+          retention-days: 90
+
+      - name: 回写题库种子
+        if: always()
+        run: bash tools/seed_sync.sh seed/question_bank_acc11.sqlite3
