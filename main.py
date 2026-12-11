@@ -687,7 +687,7 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
         if _attempt == 0:
             continue
         logger.warning(
-            "任务点已上报但平台未记为完成（多半是答案覆盖率不足未提交）: {}", point["title"]
+            "任务点已上报但平台仍未记为完成（多为成绩未达及格线/需重做）: {}", point["title"]
         )
         return ChapterResult.SKIPPED
 

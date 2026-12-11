@@ -1250,6 +1250,9 @@ class Chaoxing:
         try:
             _probe = _session.get(_url, params=_work_params)
             if _probe.status_code == 403:
+                if _job.get("soft"):
+                    logger.info(f"作业/测验无访问权限(非任务点)，忽略: {_job.get('name', '')}")
+                    return StudyResult.SUCCESS
                 logger.warning(f"章节测验无访问权限(403)，跳过: {_job.get('name', '')}")
                 return StudyResult.SKIP
             _probe_url = str(getattr(_probe, "url", "") or "")
@@ -1258,7 +1261,11 @@ class Chaoxing:
                 logger.info(f"章节测验已提交(已批阅)，跳过作答: {_job.get('name', '')}")
                 return StudyResult.SUCCESS
             # 已完成/已交卷的测验默认不再重做: 超星按“最后一次提交”记分，重做答低会把 100 分覆盖掉
-            _state = self._answered_state(_probe_text)
+            # 但「未达到及格线、需要重做」的测验会重新出题（URL 带 workAnswerId），属于可作答状态
+            if "workAnswerId" in _probe_url and ("TiMu" in _probe_text or "answer" in _probe_text):
+                _state = "fresh"
+            else:
+                _state = self._answered_state(_probe_text)
             if _state == "answered":
                 if not getattr(self.tiku, "ALLOW_RETAKE", False):
                     logger.info(f"章节测验已作答且有成绩，默认跳过以免覆盖已有成绩（allow_retake=true 可强制重做）: {_job.get('name', '')}")
@@ -1268,7 +1275,10 @@ class Chaoxing:
                 logger.warning(f"章节测验已交卷待老师批阅，批阅前不计完成，跳过: {_job.get('name', '')}")
                 return StudyResult.SKIP
             # 已作答页面只给「重做」入口, 平台仍可能拒绝重做(次数用尽/已截止), 此时再提交必然失败
-            if "function reediter(" in _probe_text or "function reediter (" in _probe_text:
+            # 低分重做页(workAnswerId)本身已确认可重做，不需要再走这里
+            if "workAnswerId" not in _probe_url and (
+                "function reediter(" in _probe_text or "function reediter (" in _probe_text
+            ):
                 _redo = re.search(
                     r'function\s+reediter\s*\(\s*\)\s*\{[^}]*?location\.href\s*=\s*"([^"]+)"', _probe_text
                 )
@@ -1307,6 +1317,9 @@ class Chaoxing:
             except RequestException:
                 _plain = None
             if _plain is not None and getattr(_plain, "status_code", 0) == 403:
+                if _job.get("soft"):
+                    logger.info(f"作业/测验无访问权限(非任务点)，忽略: {_job.get('name', '')}")
+                    return StudyResult.SUCCESS
                 logger.warning(f"章节测验无访问权限(403)，跳过: {_job.get('name', '')}")
                 return StudyResult.SKIP
             if _plain is not None and getattr(_plain, "status_code", 0) == 200:
@@ -1469,6 +1482,34 @@ class Chaoxing:
                 except Exception as e:
                     logger.warning(f"题库学习失败，跳过: {e}")
                     bank.settle(batch, {})
+
+        # 低分重做：平台允许重做时会重新出题，提交后若章节仍未记为完成就再答一轮（最多 2 轮）
+        # 每一轮都会从「已批阅」页学到上一轮错题的标准答案，所以正确率逐轮提高
+        _depth = getattr(self, "_redo_depth", 0)
+        if _depth < 2:
+            try:
+                time.sleep(2)
+                _pts = self.get_course_point(_course["courseId"], _course["clazzId"], _course["cpi"])
+                _pt = next(
+                    (
+                        x
+                        for x in _pts.get("points", [])
+                        if str(x.get("id")) == str(_job_info.get("knowledgeid"))
+                    ),
+                    None,
+                )
+            except Exception as _e:  # noqa: BLE001
+                logger.debug(f"重做前复核章节状态失败，忽略: {_e}")
+                _pt = None
+            if _pt is not None and not _pt.get("has_finished"):
+                logger.warning(
+                    f"提交后章节仍未记为完成（多为成绩未达及格线），自动重做第 {_depth + 1} 轮: {_job.get('name', _job.get('jobid', ''))}"
+                )
+                self._redo_depth = _depth + 1
+                try:
+                    return self.study_work(_course, _job, _job_info)
+                finally:
+                    self._redo_depth = _depth
         return StudyResult.SUCCESS
 
     def study_bbs(self, _course, _job, _job_info) -> StudyResult:

@@ -171,3 +171,8 @@ question_bank.sqlite3
 # 视觉分析运行时产物
 vision_cache.json
 vision_report.json
+
+# 本地扫描产物
+_account_scan.json
+_run_*.log
+

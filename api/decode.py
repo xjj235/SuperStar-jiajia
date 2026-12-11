@@ -487,14 +487,10 @@ def _process_attachment_cards(
             or property_data.get("vdoid") is not None
         )
 
-        # 作业/测试卡没有 job 标记时平台不给访问权限（实测 /mooc-ans/api/work 返回 403），
-        # 这类章节只要求打开学习页，不能当成任务点反复重试
+        # 作业/测试卡没有 job 标记时大部分是没有访问权限的（实测 /mooc-ans/api/work 返回 403），
+        # 但也可能是「成绩未达到及格线、需要重做」的测验：平台不再给 jobid，却仍然是任务点。
+        # 所以这里不再直接丢弃，而是生成 soft 任务：study_work 先探测，403 就跳过，能拿到题库就重做。
         _job_marked = bool(card.get("job") or property_data.get("isJob"))
-        if card_type in ("workid", "test") and not _job_marked:
-            logger.info(
-                f"作业/测试未标记为任务点（无访问权限），按纯资源处理: {property_data.get('title', '')}"
-            )
-            continue
 
         # 根据任务类型处理
         if is_live:
@@ -661,10 +657,17 @@ def _process_document_task(card: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _process_work_task(card: Dict[str, Any]) -> Dict[str, Any]:
-    """处理作业类型任务"""
+    """处理作业类型任务
+
+    soft=True 表示卡片没有 job 标记：可能是无权限的作业，也可能是「未达到及格线、需要重做」的测验。
+    study_work 会先探测，遇到 403 直接跳过，能打开且需要重做时才作答。
+    """
+    _prop = card.get("property") or {}
+    _soft = not bool(card.get("job") or _prop.get("isJob"))
     return {
         "type": "workid",
         "jobid": _jobid_of(card),
+        "soft": _soft,
         "otherinfo": card.get("otherInfo", ""),
         "mid": card.get("mid", ""),
         "enc": card.get("enc", ""),
