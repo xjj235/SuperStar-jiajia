@@ -1451,7 +1451,7 @@ class Chaoxing:
             else:
                 _msg = str(res_json.get("msg") or "")
                 # 作业/测验已过期、已截止、已结束属于平台侧状态，重试也不会成功，记为跳过
-                if any(_k in _msg for _k in ("已过期", "已截止", "已结束", "已关闭", "已作废", "未开放", "不在开放")):
+                if any(_k in _msg for _k in ("已过期", "已截止", "已结束", "已关闭", "已作废", "未开放", "不在开放", "无效的参数", "code-2")):
                     logger.warning(f"作业/测验已失效，跳过: {_msg}")
                     if bank is not None and submitted:
                         bank.record_submissions(batch, submitted)
