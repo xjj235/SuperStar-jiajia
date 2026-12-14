@@ -393,18 +393,31 @@ class Chaoxing:
         }
 
         # 学习界面任务卡片数, 很少有3个的, 但是对于章节解锁任务点少一个都不行, 可以从API /mooc-ans/mycourse/studentstudyAjax获取值, 或者干脆直接加, 但二者都会造成额外的请求
+        # 平台风控/模板未注入时, 同一 num 会返回「无 attachments」的占位页;
+        # num=0 拿不到卡片必须退避重试, 否则章节会被误判成「任务点解析为 0」。
+        _empty_streak = 0
+        _retry_sleeps = (5, 15, 25)
         for _possible_num in "0123456":
-
-            logger.trace("开始读取章节所有任务点...")
-
             cards_params.update({"num": _possible_num})
-            _resp = _session.get("https://mooc1.chaoxing.com/mooc-ans/knowledge/cards", params=cards_params)
-            if _resp.status_code != 200:
-                logger.error(f"未知错误: {_resp.status_code} 正在跳过")
-                logger.error(_resp.text)
-                return [], {}
+            _job_list, _job_info = [], {}
+            for _attempt, _sleep in enumerate(_retry_sleeps):
+                _resp = _session.get("https://mooc1.chaoxing.com/mooc-ans/knowledge/cards",
+                                      params=cards_params, timeout=30)
+                if _resp.status_code != 200:
+                    logger.warning(f"章节卡片请求异常: {_resp.status_code} 重试")
+                    time.sleep(_sleep)
+                    continue
 
-            _job_list, _job_info = decode_course_card(_resp.text)
+                _job_list, _job_info = decode_course_card(_resp.text)
+                if _job_list or not _job_info.get("needVisual"):
+                    break
+                # 占位页(风控或模板缺失): 平台的风控窗口通常几十秒, 按 5/15/25 秒退避
+                if _attempt < len(_retry_sleeps) - 1:
+                    logger.debug("章节卡片为占位页(num={}), {} 秒后重试", _possible_num, _sleep)
+                    time.sleep(_sleep)
+            else:
+                logger.warning("章节卡片连续返回占位页(num={}): {}", _possible_num, point.get("title"))
+
             if _job_info.get("notOpen", False):
                 # 直接返回, 节省一次请求
                 logger.info("该章节未开放")
@@ -412,6 +425,21 @@ class Chaoxing:
 
             job_list += _job_list
             job_info.update(_job_info)
+
+            if _job_list:
+                _empty_streak = 0
+            else:
+                _empty_streak += 1
+                # 卡片可能落在较后的 num(实测 num=2 仍有文档任务点), 只有连续 3 页都空才提前结束
+                if _empty_streak >= 3 and _possible_num >= "3":
+                    break
+            # 降低被风控的概率
+            time.sleep(1.0)
+
+        # 解析出真实任务点后, 单页的 resourceOnly/needVisual 标记不再适用于整章
+        if job_list:
+            for _k in ("resourceOnly", "needVisual", "emptyCard", "reason"):
+                job_info.pop(_k, None)
 
         # 纯资源章节(附件里没有任何 job=true 的任务点): 平台只认「打开过学习页」,
         # 文档/视频这类资源上报一律返回「无效的请求参数」, 直接走 studentstudyAjax

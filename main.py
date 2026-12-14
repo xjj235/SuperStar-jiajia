@@ -571,13 +571,20 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
     job_info = None
     jobs, job_info = chaoxing.get_job_list(course, point)
 
-    # 文档类任务点只能靠打开学习页登记(平台的上报接口对这类任务返回「无效的请求参数」),
-    # 先打开页面把它登记掉, 再把文档任务从待办里剔除, 避免整章被误判为「无法上报」
+    # 平台风控时章节卡片会返回占位页(没有 attachments), 表现为「任务点解析为 0」。
+    # 这类失败是瞬时的: 等几秒重读一次, 大多数能恢复, 避免整章被误判失败。
+    if not jobs and int(point.get("jobCount") or 0) > 0:
+        logger.warning(f"章节任务点首次解析为空，等待后重读: {point['title']}")
+        time.sleep(6)
+        try:
+            jobs, job_info = chaoxing.get_job_list(course, point)
+        except Exception as _e:  # noqa: BLE001
+            logger.warning(f"重读章节任务点失败: {_e}")
+
+    # 文档任务点走 study_document 上报(平台有 4~6 秒延迟, 结果复核逻辑会等)
     _doc_jobs = [j for j in jobs if j.get("type") == "document"]
     if _doc_jobs:
-        chaoxing.study_emptypage(course, point)
-        jobs = [j for j in jobs if j.get("type") != "document"]
-        logger.debug(f"文档任务点已改为打开学习页登记: {point['title']}（{len(_doc_jobs)} 个）")
+        logger.debug(f"本章含文档任务点 {len(_doc_jobs)} 个: {point['title']}")
 
     # 发现未开放章节, 根据配置处理
     if job_info.get("notOpen", False):
@@ -647,13 +654,14 @@ def process_chapter(chaoxing: Chaoxing, course:dict[str, Any], point:dict[str, A
             _vision = chaoxing.vision_probe_point(
                 course, point, images=job_info.get("images"), kind="task_point"
             )
-        logger.error(
-            "章节任务点解析为 0（应有 {} 个），已标记失败: {} | 视觉: {}",
+        # 多次退避重读仍是占位页: 属于平台风控/页面未生成, 下次运行会重试, 不该判本章失败
+        logger.warning(
+            "章节任务点解析为 0（应有 {} 个，疑似平台风控占位页），跳过本章待下次运行: {} | 视觉: {}",
             _expected,
             point["title"],
             _vision or "未提供页面图片",
         )
-        return ChapterResult.ERROR
+        return ChapterResult.SKIPPED
 
     # TODO: 个别章节很恶心，多到5个点，可以并行处理，将来会让不同课程不同章节的所有任务点共享一个队列，从而实现全局并行
     job_results:list[StudyResult]=[]
