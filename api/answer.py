@@ -311,6 +311,15 @@ class Tiku:
         hit = bank.lookup(qkey, self.BANK_MIN_CONFIDENCE)
         if not hit:
             return None
+        # 低分重做轮：忽略 AI/缓存类旧答案，重新作答（否则每次重做提交的都是同一份错答案）
+        if getattr(self, "_force_refresh", False) and hit.get("source") in (
+            "ai",
+            "provider",
+            "cache",
+            "random",
+        ):
+            logger.info(f"重做轮次：忽略低可信题库命中[{hit.get('source')}]：{q_info['title']}")
+            return None
         mr = match_answer(hit['answer'], q_info, self.true_list, self.false_list)
         if not mr.ok:
             logger.debug(f"题库答案 {hit.get('answer')!r} 无法映射到当前题型，改为重新查询")

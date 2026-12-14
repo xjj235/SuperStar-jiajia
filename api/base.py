@@ -1059,6 +1059,11 @@ class Chaoxing:
         if self.tiku.DISABLE or not self.tiku:
             return StudyResult.SUCCESS
         _ORIGIN_HTML_CONTENT = ""  # 用于配合输出网页源码, 帮助修复#391错误
+        # 低分重做轮：让题库忽略旧的 AI/缓存答案，重新作答（避免每轮提交同一份错答案）
+        try:
+            self.tiku._force_refresh = getattr(self, "_redo_depth", 0) > 0
+        except Exception:
+            pass
 
         def random_answer(options: str) -> str:
             answer = ""
