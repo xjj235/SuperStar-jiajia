@@ -393,14 +393,16 @@ class Chaoxing:
         }
 
         # 学习界面任务卡片数, 很少有3个的, 但是对于章节解锁任务点少一个都不行, 可以从API /mooc-ans/mycourse/studentstudyAjax获取值, 或者干脆直接加, 但二者都会造成额外的请求
-        # 平台风控/模板未注入时, 同一 num 会返回「无 attachments」的占位页;
-        # num=0 拿不到卡片必须退避重试, 否则章节会被误判成「任务点解析为 0」。
+        # 平台风控/模板未注入时, num=0 会返回「无 attachments」的占位页;
+        # 此时必须退避重试, 否则章节会被误判成「任务点解析为 0」。
+        # num>=1 的空页是正常的「没有更多卡片」, 不能重试(纯浪费时间)。
         _empty_streak = 0
         _retry_sleeps = (5, 15, 25)
         for _possible_num in "0123456":
             cards_params.update({"num": _possible_num})
             _job_list, _job_info = [], {}
-            for _attempt, _sleep in enumerate(_retry_sleeps):
+            _sleeps = _retry_sleeps if _possible_num == "0" else (0,)
+            for _attempt, _sleep in enumerate(_sleeps):
                 _resp = _session.get("https://mooc1.chaoxing.com/mooc-ans/knowledge/cards",
                                       params=cards_params, timeout=30)
                 if _resp.status_code != 200:
@@ -412,10 +414,13 @@ class Chaoxing:
                 if _job_list or not _job_info.get("needVisual"):
                     break
                 # 占位页(风控或模板缺失): 平台的风控窗口通常几十秒, 按 5/15/25 秒退避
-                if _attempt < len(_retry_sleeps) - 1:
+                if _attempt < len(_sleeps) - 1:
                     logger.debug("章节卡片为占位页(num={}), {} 秒后重试", _possible_num, _sleep)
                     time.sleep(_sleep)
             else:
+                if _possible_num != "0":
+                    logger.debug("章节无更多卡片(num={}): {}", _possible_num, point.get("title"))
+            if _possible_num == "0" and not _job_list and _job_info.get("needVisual"):
                 logger.warning("章节卡片连续返回占位页(num={}): {}", _possible_num, point.get("title"))
 
             if _job_info.get("notOpen", False):
@@ -430,8 +435,8 @@ class Chaoxing:
                 _empty_streak = 0
             else:
                 _empty_streak += 1
-                # 卡片可能落在较后的 num(实测 num=2 仍有文档任务点), 只有连续 3 页都空才提前结束
-                if _empty_streak >= 3 and _possible_num >= "3":
+                # 卡片可能落在较后的 num(实测 num=2 仍有文档任务点), 连续 2 页都空也要读到 num=3 再停
+                if _empty_streak >= 2 and _possible_num >= "3":
                     break
             # 降低被风控的概率
             time.sleep(1.0)
